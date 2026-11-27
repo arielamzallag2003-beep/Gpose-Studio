@@ -209,8 +209,8 @@ public sealed class GpuRenderer : IDisposable
         public float ShadowSoftness; public float ShadowR; public float ShadowG; public float ShadowB;
         public float ShadowContact; public float ShadowDepth; public float ShadowPad0; public float ShadowPad1;
         public float EdgeErode; public float EdgeDespill; public float EdgeWrap; public float EdgeWrapWidth;
-        public float FilmRolloff; public float FilmToe; public float FilmSat; public float FilmPad0;
-        public float LensVig; public float LensCornerSoft; public float ChromaRadial; public float LensPad0;
+        public float FilmRolloff; public float FilmToe; public float FilmSat; public float DitherAmt;
+        public float LensVig; public float LensCornerSoft; public float ChromaRadial; public float Perceptual;
         public float BackdropLightAmt; public float BackdropLightX; public float BackdropLightY; public float BackdropLightSize;
         public float ZoneNear; public float ZoneNearSoft; public int ZoneWet; public int ZoneBeauty;
         public int ZoneSkin; public int ZoneBacklight; public int ZoneShadow; public int ZoneBokeh;
@@ -252,6 +252,20 @@ public sealed class GpuRenderer : IDisposable
         public float FrameFillR; public float FrameFillG; public float FrameFillB; public float FrameFillA;
         public int RegionMask; public float RegionOpacity; public int RegionExclude; public float FramePad1;
         public fixed float MaskX[96];
+        public float InkAmount; public float InkRadius; public float InkTau; public float InkSoft;
+        public float InkThresh; public float InkGate; public float InkCoherence; public float InkPaper;
+        public float InkR; public float InkG; public float InkB; public int ZoneInk;
+        public float HalftoneAmt; public float HalftonePitch; public float HalftoneAngle; public float HalftoneSoft;
+        public int HalftoneMode; public int ZoneHalftone; public float KuwaharaFlow; public float HtPad1;
+        public float HtInkR; public float HtInkG; public float HtInkB; public float HtPad2;
+        public float HtPaperR; public float HtPaperG; public float HtPaperB; public float HtPad3;
+        public float CelAmount; public float CelSteps; public float CelSoft; public float CelChroma;
+        public float CelTint; public float CelTintR; public float CelTintG; public float CelTintB;
+        public int ZoneCel;
+        public float TechniAmount; public float TechniPower; public float TechniNegR; public float TechniNegG;
+        public float TechniNegB; public float Techni2Amount; public float Techni2Color; public float Techni2Bright;
+        public float Techni2Sat; public int ZoneTechnicolor; public float TechniPad0; public float TechniPad1;
+        public float DepthLo; public float DepthRangeInv; public float CelPad2;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -260,7 +274,7 @@ public sealed class GpuRenderer : IDisposable
         public float TexelX; public float TexelY;
         public float DirX; public float DirY;
         public float Threshold; public float Radius;
-        public float Pad0; public float Pad1;
+        public float DepthLo; public float DepthRangeInv;
     }
 
     private const string Hlsl = @"
@@ -399,8 +413,8 @@ cbuffer P : register(b0) {
     float shadowSoftness; float shadowR; float shadowG; float shadowB;
     float shadowContact; float shadowDepth; float shadowPad0; float shadowPad1;
     float edgeErode; float edgeDespill; float edgeWrap; float edgeWrapWidth;
-    float filmRolloff; float filmToe; float filmSat; float filmPad0;
-    float lensVig; float lensCornerSoft; float chromaRadial; float lensPad0;
+    float filmRolloff; float filmToe; float filmSat; float ditherAmt;
+    float lensVig; float lensCornerSoft; float chromaRadial; float perceptual;
     float backdropLightAmt; float backdropLightX; float backdropLightY; float backdropLightSize;
     float zoneNear; float zoneNearSoft; int zoneWet; int zoneBeauty;
     int zoneSkin; int zoneBacklight; int zoneShadow; int zoneBokeh;
@@ -442,6 +456,20 @@ cbuffer P : register(b0) {
     float frameFillR; float frameFillG; float frameFillB; float frameFillA;
     int regionMask; float regionOpacity; int regionExclude; float framePad1;
     float4 maskX[24];
+    float inkAmount; float inkRadius; float inkTau; float inkSoft;
+    float inkThresh; float inkGate; float inkCoherence; float inkPaper;
+    float inkR; float inkG; float inkB; int zoneInk;
+    float halftoneAmt; float halftonePitch; float halftoneAngle; float halftoneSoft;
+    int halftoneMode; int zoneHalftone; float kuwaharaFlow; float htPad1;
+    float htInkR; float htInkG; float htInkB; float htPad2;
+    float htPaperR; float htPaperG; float htPaperB; float htPad3;
+    float celAmount; float celSteps; float celSoft; float celChroma;
+    float celTint; float celTintR; float celTintG; float celTintB;
+    int zoneCel;
+    float techniAmount; float techniPower; float techniNegR; float techniNegG;
+    float techniNegB; float techni2Amount; float techni2Color; float techni2Bright;
+    float techni2Sat; int zoneTechnicolor; float techniPad0; float techniPad1;
+    float depthLo; float depthRangeInv; float celPad2;
 };
 Texture2D colorTex : register(t0);
 Texture2D depthTex : register(t1);
@@ -458,6 +486,7 @@ Texture2D memeTex4 : register(t11);
 Texture2D memeTex5 : register(t12);
 Texture2D memeTex6 : register(t13);
 Texture2D memeTex7 : register(t14);
+Texture2D inkTex : register(t15);
 SamplerState samp : register(s0);
 
 float4 SampleMeme(int i, float2 uv, float lod) {
@@ -520,13 +549,15 @@ float Linearize(float2 duv) {
     float rz = depthTex.Sample(samp, duv).r;
     float z = 1.0 - rz;
     const float FAR = 1000.0;
-    return z / (FAR - z * (FAR - 1.0));
+    float lin = z / (FAR - z * (FAR - 1.0));
+    return saturate((lin - depthLo) * depthRangeInv);
 }
 float LinearizeL(float2 duv) {
     float rz = depthTex.SampleLevel(samp, duv, 0).r;
     float z = 1.0 - rz;
     const float FAR = 1000.0;
-    return z / (FAR - z * (FAR - 1.0));
+    float lin = z / (FAR - z * (FAR - 1.0));
+    return saturate((lin - depthLo) * depthRangeInv);
 }
 
 float DepthCoverage(float2 duvC, float2 rad, float linC, float bias, float sgn) {
@@ -560,6 +591,28 @@ float RimSide(float2 uv, float asp) {
     float sd = dot(d, float2(cos(rimSplitAngle), sin(rimSplitAngle))) - rimSplitOffset;
     float f = max(rimSplitSoft, 1e-3);
     return smoothstep(-f, f, sd);
+}
+
+float3 SrgbToLin(float3 c) { return pow(max(c, 0.0), 2.2); }
+float3 LinToSrgb(float3 c) { return pow(max(c, 0.0), 1.0 / 2.2); }
+float3 RgbToOklab(float3 srgb) {
+    float3 c = SrgbToLin(srgb);
+    float3 lms = float3(dot(c, float3(0.4122214708, 0.5363325363, 0.0514459929)),
+                        dot(c, float3(0.2119034982, 0.6806995451, 0.1073969566)),
+                        dot(c, float3(0.0883024619, 0.2817188376, 0.6299787005)));
+    lms = pow(max(lms, 0.0), 1.0 / 3.0);
+    return float3(dot(lms, float3(0.2104542553, 0.7936177850, -0.0040720468)),
+                  dot(lms, float3(1.9779984951, -2.4285922050, 0.4505937099)),
+                  dot(lms, float3(0.0259040371, 0.7827717662, -0.8086757660)));
+}
+float3 OklabToRgb(float3 lab) {
+    float3 lms = float3(dot(lab, float3(1.0, 0.3963377774, 0.2158037573)),
+                        dot(lab, float3(1.0, -0.1055613458, -0.0638541728)),
+                        dot(lab, float3(1.0, -0.0894841775, -1.2914855480)));
+    lms = lms * lms * lms;
+    return LinToSrgb(max(float3(dot(lms, float3(4.0767416621, -3.3077115913, 0.2309699292)),
+                                dot(lms, float3(-1.2684380046, 2.6097574011, -0.3413193965)),
+                                dot(lms, float3(-0.0041960863, -0.7034186147, 1.7076147010))), 0.0));
 }
 
 float3 MaskHsv(float3 c) {
@@ -911,11 +964,36 @@ float AaStep(float e, float x) { float w = max(fwidth(x), 1e-4); return smoothst
 float3 Kuwahara(float2 uv) {
     float2 t = float2(texelX, texelY);
     int R = (int)round(clamp(kuwaharaRadius, 1.0, 5.0));
+
+    float2 ax = float2(1.0, 0.0), ay = float2(0.0, 1.0);
+    if (kuwaharaFlow > 0.0) {
+        float3 gx = float3(0,0,0), gy = float3(0,0,0);
+        [unroll] for (int sy = -1; sy <= 1; sy++) {
+            [unroll] for (int sx = -1; sx <= 1; sx++) {
+                float3 sc = colorTex.Sample(samp, uv + float2(sx, sy) * t).rgb;
+                float wx = (sx == 0) ? 0.0 : (float)sx * ((sy == 0) ? 2.0 : 1.0);
+                float wy = (sy == 0) ? 0.0 : (float)sy * ((sx == 0) ? 2.0 : 1.0);
+                gx += sc * wx; gy += sc * wy;
+            }
+        }
+        float Jxx = dot(gx, gx), Jyy = dot(gy, gy), Jxy = dot(gx, gy);
+        float disc = sqrt(max((Jxx - Jyy) * (Jxx - Jyy) + 4.0 * Jxy * Jxy, 0.0));
+        float lam1 = 0.5 * (Jxx + Jyy + disc), lam2 = 0.5 * (Jxx + Jyy - disc);
+        float aniso = (lam1 + lam2 > 1e-6) ? saturate((lam1 - lam2) / (lam1 + lam2)) : 0.0;
+        float2 dir = float2(Jxy, lam1 - Jxx);
+        float dl = length(dir);
+        dir = (dl > 1e-6) ? dir / dl : float2(1.0, 0.0);
+        float k = 1.0 + kuwaharaFlow * aniso * 1.6;
+        ax = dir * k;
+        ay = float2(-dir.y, dir.x) / k;
+    }
+
     float3 m0 = float3(0,0,0), m1 = m0, m2 = m0, m3 = m0;
     float s0 = 0, s1 = 0, s2 = 0, s3 = 0, n0 = 0, n1 = 0, n2 = 0, n3 = 0;
     [loop] for (int dy = -R; dy <= R; dy++) {
         [loop] for (int dx = -R; dx <= R; dx++) {
-            float3 col = colorTex.Sample(samp, uv + float2(dx, dy) * t).rgb;
+            float2 off = ax * (float)dx + ay * (float)dy;
+            float3 col = colorTex.Sample(samp, uv + off * t).rgb;
             float l2 = Luma(col); l2 = l2 * l2;
             if (dx <= 0 && dy <= 0) { m0 += col; s0 += l2; n0 += 1.0; }
             if (dx >= 0 && dy <= 0) { m1 += col; s1 += l2; n1 += 1.0; }
@@ -2610,6 +2688,111 @@ float3 Starfield(float2 sp, float density, float size, float sparkle, float3 tin
     return star;
 }
 
+void DrawElements(int phase, float2 uv, float asp, inout float lin, inout float3 c,
+                  inout bool depthWritten) {
+        [loop] for (int Li = 0; Li < 8; Li++) {
+            int bi = Li * 6;
+            float4 ea = elem[bi + 0], eb = elem[bi + 1], ecol = elem[bi + 2], ef = elem[bi + 3], eg = elem[bi + 4];
+            float4 erow = elem[bi + 5];
+            int eblend = (int)(erow.x + 0.5);
+            int eflags = (int)(erow.y + 0.5);
+            float efeath = erow.z;
+            int etype = (int)(ea.x + 0.5);
+            float einten = ecol.w;
+            if (etype == 0 || abs(einten) <= 0.001) continue;
+            bool inScene = (eflags & 16384) != 0;
+            if (inScene != (phase == 0)) continue;
+            float edepth = eg.w;
+            bool eHasDepth = (edepth > 0.0) && (hasDepth != 0);
+            if (eHasDepth && lin < edepth - 0.0005) continue;
+            float emask = (ef.y > 0.5 || hasDepth == 0) ? 1.0 : smoothstep(bgRecolorStart, bgRecolorStart + max(bgRecolorFeather, 0.003), lin);
+            emask *= MaskFor((((eflags >> 4) & 255) << 3) | (((eflags >> 12) & 3) << 11));
+            if (emask <= 0.001) continue;
+            float2 Pe = uv - float2(0.5 + ea.y, 0.5 + ea.z); Pe.x *= asp;
+            float erot = eb.y + time * eb.z;
+            float ecs = cos(erot), esn = sin(erot);
+            Pe = float2(Pe.x * ecs - Pe.y * esn, Pe.x * esn + Pe.y * ecs);
+            float er = max(ea.w, 0.008), eh = max(eb.x, 0.006), et = max(eb.w, 0.002);
+            float esides = clamp(ef.z, 3.0, 12.0), efill = ef.x;
+            float esy = (ef.w > 0.001) ? ef.w : er;
+            float2 aPe = abs(Pe);
+            float2 Pr = float2(Pe.x, Pe.y * (er / max(esy, 0.008)));
+            float2 aPr = abs(Pr);
+            float cov = 0.0;
+            float sd = 1e9;
+            if (etype == 18) {
+                float2 dims = MemeDims(Li);
+                float ia = (dims.y > 0.5) ? dims.x / dims.y : 1.0;
+                float ehh = (ef.w > 0.001) ? esy : er / max(ia, 0.01);
+                int fit = (eflags >> 2) & 3;
+
+                float2 q = float2(Pe.x / max(er, 1e-4), -Pe.y / max(ehh, 1e-4)) * 0.5 + 0.5;
+                float2 iuv = q;
+                bool inside = true;
+                if (fit == 3) {
+                    iuv = frac(q);
+                } else {
+                    if (fit != 2) {
+                        float boxA = max(er, 1e-4) / max(ehh, 1e-4);
+                        float2 sc = (fit == 0)
+                            ? ((ia > boxA) ? float2(1.0, ia / boxA) : float2(boxA / ia, 1.0))
+                            : ((ia > boxA) ? float2(boxA / ia, 1.0) : float2(1.0, ia / boxA));
+                        iuv = (q - 0.5) * sc + 0.5;
+                    }
+                    inside = (q.x >= 0.0 && q.x <= 1.0 && q.y >= 0.0 && q.y <= 1.0)
+                          && (iuv.x >= 0.0 && iuv.x <= 1.0 && iuv.y >= 0.0 && iuv.y <= 1.0);
+                }
+                if (!inside) continue;
+
+                if ((eflags & 1) != 0) iuv.x = 1.0 - iuv.x;
+                if ((eflags & 2) != 0) iuv.y = 1.0 - iuv.y;
+
+                float2 fp = float2(texelX * asp / max(2.0 * er, 1e-4), texelY / max(2.0 * ehh, 1e-4));
+                float minif = max(fp.x * max(dims.x, 1.0), fp.y * max(dims.y, 1.0));
+                float4 img = SampleMemeAA(Li, iuv, fp, max(log2(max(minif, 1.0)), 0.0), minif > 1.35);
+
+                float ia2 = img.a * emask;
+                if (efeath > 0.0005 && fit != 3) {
+                    float2 dq = min(q, 1.0 - q);
+                    ia2 *= smoothstep(0.0, max(efeath, 1e-4), min(dq.x, dq.y));
+                }
+                float3 isrc = img.rgb * ecol.rgb;
+                if (eHasDepth && phase == 0 && ia2 > 0.001) { lin = lerp(lin, edepth, saturate(ia2)); depthWritten = true; }
+                if (eblend == 0 || eblend == 1) c = lerp(c, isrc, ia2 * saturate(einten));
+                else if (eblend == 2) c += isrc * ia2 * einten;
+                else c = ElemBlend(c, isrc, ia2 * saturate(abs(einten)), eblend);
+                continue;
+            }
+            if (etype == 1) { sd = length(Pr) - er; cov = efill > 0.5 ? smoothstep(er, er * 0.98, length(Pr)) : smoothstep(et, 0.0, abs(sd)); }
+            else if (etype == 2) { sd = length(Pr) - er; cov = smoothstep(er, er * 0.98, length(Pr)); }
+            else if (etype == 3) { sd = NgonSD(Pr, er, esides); cov = efill > 0.5 ? smoothstep(0.004, -0.004, sd) : smoothstep(et, 0.0, abs(sd)); }
+            else if (etype == 4) { float sg = 6.2831853 / esides; float k = atan2(Pr.y, Pr.x); k = k - sg * floor(k / sg + 0.5); sd = length(Pr) - lerp(er, er * 0.45, abs(k) / (sg * 0.5)); cov = efill > 0.5 ? smoothstep(0.004, -0.004, sd) : smoothstep(et, 0.0, abs(sd)); }
+            else if (etype == 5) { float arm = er * 0.28; float2 q1 = aPr - float2(er, arm); float2 q2 = aPr - float2(arm, er); sd = min(length(max(q1, 0.0)) + min(max(q1.x, q1.y), 0.0), length(max(q2, 0.0)) + min(max(q2.x, q2.y), 0.0)); cov = efill > 0.5 ? smoothstep(0.004, -0.004, sd) : smoothstep(et, 0.0, abs(sd)); }
+            else if (etype == 6) { float2 q = aPe - float2(er, esy); sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0); cov = efill > 0.5 ? smoothstep(0.004, -0.004, sd) : smoothstep(et, 0.0, abs(sd)); }
+            else if (etype == 7) { float ang = atan2(Pr.x, -Pr.y); float av = smoothstep(3.1415927 * saturate(esides / 12.0) + 0.06, 3.1415927 * saturate(esides / 12.0) - 0.02, abs(ang)); sd = abs(length(Pr) - er) + (1.0 - av) * 1.0; cov = (efill > 0.5 ? smoothstep(er, er * 0.97, length(Pr)) : smoothstep(et, 0.0, abs(length(Pr) - er))) * av; }
+            else if (etype == 8) { sd = SegSD(Pe, float2(-er, 0.0), float2(er, 0.0)); cov = smoothstep(et, 0.0, sd); }
+            else if (etype == 9) { float bl = min(0.055, er * 0.5); float2 bc = float2(er * asp, eh); cov = max(smoothstep(et, 0.0, SegSD(aPe, float2(bc.x - bl, bc.y), bc)), smoothstep(et, 0.0, SegSD(aPe, float2(bc.x, bc.y - bl), bc))); }
+            else if (etype == 10) { float rd = length(Pr); float ring = smoothstep(et * 1.3, 0.0, abs(rd - er)); float dotc = smoothstep(et * 1.6, 0.0, rd - et); float tv = smoothstep(et, 0.0, SegSD(float2(Pr.x, abs(Pr.y)), float2(0.0, er * 1.25), float2(0.0, er * 1.7))); float th2 = smoothstep(et, 0.0, SegSD(float2(aPr.x, Pr.y), float2(er * 1.25, 0.0), float2(er * 1.7, 0.0))); cov = ring + dotc + tv + th2; }
+            else if (etype == 11) { float rd = length(Pr); if (rd < er * 1.12) { cov = smoothstep(et, 0.0, abs(rd - er)); cov = max(cov, smoothstep(et, 0.0, abs(rd - er * 0.6)) * 0.7); cov = max(cov, smoothstep(et, 0.0, abs(Pr.x)) * step(rd, er) * 0.6); cov = max(cov, smoothstep(et, 0.0, abs(Pr.y)) * step(rd, er) * 0.6); float da = frac((atan2(Pr.y, Pr.x) - time * 1.6) / 6.2831853); cov = max(cov, (1.0 - da) * step(rd, er) * 0.5); } }
+            else if (etype == 12) { float per = max(eh, 0.015); float idx = floor(Pe.x / per + 0.5); float mj = (fmod(abs(idx), 5.0) < 0.5) ? 1.0 : 0.0; float tl = lerp(0.012, 0.024, mj); float within = step(0.0, Pe.y) * step(Pe.y, tl) * step(abs(Pe.x), er); cov = smoothstep(et, 0.0, abs(Pe.x - idx * per)) * within; cov = max(cov, smoothstep(et, 0.0, SegSD(Pe, float2(-0.016, -0.03), float2(0.0, -0.008)))); cov = max(cov, smoothstep(et, 0.0, SegSD(Pe, float2(0.016, -0.03), float2(0.0, -0.008)))); }
+            else if (etype == 13) { [unroll] for (int tb = 0; tb < 4; tb++) { float ln = er * (0.5 + 0.5 * frac(sin((float)tb * 12.7) * 43.0)); float2 a2 = float2(0.0, (float)tb * 0.022); cov = max(cov, smoothstep(et, 0.0, SegSD(Pe, a2, a2 + float2(ln, 0.0)))); } }
+            else if (etype == 14) { float2 Pt = float2(Pe.x, Pe.y * (1.0 + eh * 4.0)); float rd = length(Pt); cov = smoothstep(er, er * 0.88, rd) * 0.3 + smoothstep(et * 3.0, 0.0, abs(rd - er)); }
+            else if (etype == 15) { float2 Pt = float2(Pe.x, Pe.y * (1.0 + eh * 4.0)); float rd = length(Pt); float inr = er * 0.5; cov = smoothstep(er, er * 0.9, rd) * smoothstep(inr, inr * 1.15, rd) * 0.3 + max(smoothstep(et * 3.0, 0.0, abs(rd - er)), smoothstep(et * 3.0, 0.0, abs(rd - inr))); }
+            else if (etype == 16) { float2 Pt = float2(Pe.x, Pe.y * (1.0 + eh * 4.0)); float rd = length(Pt); float cang = atan2(Pt.x, -Pt.y); float hf = 3.1415927 * saturate(esides / 12.0); float within = smoothstep(hf + 0.03, hf - 0.03, abs(cang)) * smoothstep(er, er * 0.97, rd); cov = within * 0.3 + within * smoothstep(et * 3.0, 0.0, abs(rd - er)); }
+            else if (etype == 17) { float2 q = abs(Pe) - float2(er, er * 2.6); float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0); cov = smoothstep(0.0, -0.008, d) * 0.3 + smoothstep(et * 3.0, 0.0, abs(d)); }
+            float eglow = eg.x;
+            if (eglow > 0.001 && sd < 1e8) {
+                float egw = (eg.y > 0.0005) ? eg.y : 0.045;
+                cov = max(cov, saturate(eglow) * exp(-abs(sd) / egw));
+            }
+            if (efeath > 0.0005 && sd < 1e8) cov = max(cov, smoothstep(efeath, 0.0, max(sd, 0.0)));
+            cov = saturate(cov) * emask;
+            if (eHasDepth && phase == 0 && cov > 0.001) { lin = lerp(lin, edepth, cov); depthWritten = true; }
+            if (eblend == 0 || eblend == 2) c += ecol.rgb * cov * einten;
+            else c = ElemBlend(c, ecol.rgb, cov * saturate(abs(einten)), eblend);
+        }
+}
+
 float4 PS(VSOut i) : SV_Target {
     float2 suv = float2(i.uv.x, 1.0 - i.uv.y);
     float asp = texelX > 0.0 ? texelY / texelX : 1.0;
@@ -2645,6 +2828,39 @@ float4 PS(VSOut i) : SV_Target {
             gMaskSD[mk] = MaskEdgeSDK(mk, suv, lin, asp, msrc);
     }
 
+    float coc = 0.0;
+    if (hasDepth != 0 && dofStrength > 0.0)
+        coc = saturate((abs(lin - dofFocus) - dofRange) / max(dofRange, 0.05)) * dofStrength;
+
+    float3 c;
+    if (coc > 0.003) {
+        float2 r = coc * 14.0 * float2(texelX, texelY);
+        c = colorTex.Sample(samp, cuv).rgb;
+        [unroll] for (int k = 0; k < 8; k++)
+            c += colorTex.Sample(samp, cuv + DISK[k] * r).rgb;
+        c /= 9.0;
+    } else if (chroma > 0.0) {
+        float2 cdv = cuv - 0.5;
+        float crr = saturate(dot(cdv, cdv) * 4.0);
+        float2 off = cdv * chroma * 0.03 * lerp(1.0, crr * 1.8, saturate(chromaRadial));
+        c.r = colorTex.Sample(samp, cuv + off).r;
+        c.g = colorTex.Sample(samp, cuv).g;
+        c.b = colorTex.Sample(samp, cuv - off).b;
+    } else {
+        c = colorTex.Sample(samp, cuv).rgb;
+    }
+
+    bool elemDepthWritten = false;
+    DrawElements(0, i.uv, asp, lin, c, elemDepthWritten);
+
+    if (elemDepthWritten) {
+        [loop] for (int mz = 0; mz < 8; mz++) {
+            gMaskW[mz] = MaskShapeK(mz, suv, duv, lin, asp, msrc);
+            if (maskF[mz * 2].x > 0.5)
+                gMaskSD[mz] = MaskEdgeSDK(mz, suv, lin, asp, msrc);
+        }
+    }
+
     if (debugView == 5) {
         float w = gMaskW[clamp(maskShow, 1, 8) - 1];
         float3 sc = colorTex.SampleLevel(samp, cuv, 0).rgb;
@@ -2672,27 +2888,6 @@ float4 PS(VSOut i) : SV_Target {
         return float4(o, 1.0);
     }
 
-    float coc = 0.0;
-    if (hasDepth != 0 && dofStrength > 0.0)
-        coc = saturate((abs(lin - dofFocus) - dofRange) / max(dofRange, 0.05)) * dofStrength;
-
-    float3 c;
-    if (coc > 0.003) {
-        float2 r = coc * 14.0 * float2(texelX, texelY);
-        c = colorTex.Sample(samp, cuv).rgb;
-        [unroll] for (int k = 0; k < 8; k++)
-            c += colorTex.Sample(samp, cuv + DISK[k] * r).rgb;
-        c /= 9.0;
-    } else if (chroma > 0.0) {
-        float2 cdv = cuv - 0.5;
-        float crr = saturate(dot(cdv, cdv) * 4.0);
-        float2 off = cdv * chroma * 0.03 * lerp(1.0, crr * 1.8, saturate(chromaRadial));
-        c.r = colorTex.Sample(samp, cuv + off).r;
-        c.g = colorTex.Sample(samp, cuv).g;
-        c.b = colorTex.Sample(samp, cuv - off).b;
-    } else {
-        c = colorTex.Sample(samp, cuv).rgb;
-    }
     if (sharpen > 0.0) {
         float2 tx = float2(texelX, 0.0), ty = float2(0.0, texelY);
         float3 blur = (colorTex.Sample(samp, cuv + tx).rgb + colorTex.Sample(samp, cuv - tx).rgb
@@ -2773,17 +2968,32 @@ float4 PS(VSOut i) : SV_Target {
     c *= exp2(exposure);
     if (blackPoint > 0.0 || whitePoint != 1.0)
         c = saturate((c - blackPoint) / max(whitePoint - blackPoint, 1e-3));
-    c.r *= 1.0 + temperature;
-    c.b *= 1.0 - temperature;
-    c.g *= 1.0 + tint;
+    if (perceptual < 0.5) {
+        c.r *= 1.0 + temperature;
+        c.b *= 1.0 - temperature;
+        c.g *= 1.0 + tint;
+    }
     c = pow(max(c * (1.0 + gain) + lift, 0.0), 1.0 / (1.0 + gamma));
     c = (c - 0.5) * (1.0 + contrast) + 0.5;
-    float luma = dot(c, float3(0.299, 0.587, 0.114));
-    c = luma + (c - luma) * (1.0 + saturation);
-    float vmx = max(c.r, max(c.g, c.b));
-    float vmn = min(c.r, min(c.g, c.b));
-    float vlum = dot(c, float3(0.299, 0.587, 0.114));
-    c = lerp(float3(vlum, vlum, vlum), c, 1.0 + vibrance * (1.0 - saturate(vmx - vmn)));
+    if (perceptual > 0.5) {
+        float3 lab = RgbToOklab(max(c, 0.0));
+        lab.b += temperature * 0.20;
+        lab.y += tint * 0.20;
+        float chroma = length(float2(lab.y, lab.z));
+        lab.y *= 1.0 + saturation;
+        lab.z *= 1.0 + saturation;
+        float vb = 1.0 + vibrance * saturate(1.0 - chroma * 3.2);
+        lab.y *= vb;
+        lab.z *= vb;
+        c = OklabToRgb(lab);
+    } else {
+        float luma = dot(c, float3(0.299, 0.587, 0.114));
+        c = luma + (c - luma) * (1.0 + saturation);
+        float vmx = max(c.r, max(c.g, c.b));
+        float vmn = min(c.r, min(c.g, c.b));
+        float vlum = dot(c, float3(0.299, 0.587, 0.114));
+        c = lerp(float3(vlum, vlum, vlum), c, 1.0 + vibrance * (1.0 - saturate(vmx - vmn)));
+    }
 
     if (hueShift != 0.0) c = HueShift(c, hueShift);
 
@@ -3198,6 +3408,129 @@ float4 PS(VSOut i) : SV_Target {
         c += rcol * rim * rimStrength;
     }
 
+    if (techniAmount > 0.0 || techni2Amount > 0.0) {
+        float tz = ZoneMask(zoneTechnicolor, lin, scopeSplit, scopeSoft);
+        if (tz > 0.001) {
+            float3 tc = c;
+            if (techni2Amount > 0.0) {
+                float3 q = saturate(tc);
+                float3 inv = 1.0 - q;
+                float3 prod = q * inv.grg * inv.bbr;
+                float3 a1 = prod * techni2Color;
+                float3 a2 = prod * techni2Bright;
+                float3 r2 = (q - a1.grg + a2) - a1.bbr;
+                r2 = lerp(q, r2, saturate(techni2Amount));
+                float gl = dot(r2, float3(0.3333333, 0.3333333, 0.3333333));
+                tc = lerp(float3(gl, gl, gl), r2, max(techni2Sat, 0.0));
+            }
+            if (techniAmount > 0.0) {
+                float pw = max(techniPower, 0.001);
+                float2 nr = tc.rg / max(techniNegR * pw, 1e-4);
+                float2 ng = tc.rg / max(techniNegG * pw, 1e-4);
+                float2 nb = tc.rb / max(techniNegB * pw, 1e-4);
+                float dr = dot(float2(1.05, 0.620), nr);
+                float dg = dot(float2(0.30, 1.00), ng);
+                float db = dot(float2(1.00, 1.05), nb);
+                float3 outR = float3(dr, dr, dr) + float3(0.0, 1.30, 1.00);
+                float3 outG = float3(dg, dg, dg) + float3(1.0, 0.00, 1.05);
+                float3 outB = float3(db, db, db) + float3(1.6, 1.60, 0.05);
+                tc = lerp(tc, outR * outG * outB, saturate(techniAmount));
+            }
+            c = lerp(c, max(tc, 0.0), tz);
+        }
+    }
+
+    if (celAmount > 0.0) {
+        float cz = ZoneMask(zoneCel, lin, scopeSplit, scopeSoft);
+        if (cz > 0.001) {
+            float3 clab = RgbToOklab(max(c, 0.0));
+            float steps = max(celSteps, 2.0);
+            float ct = saturate(clab.x) * steps;
+            float cfl = floor(ct);
+            float cfr = ct - cfl;
+            float csoft = clamp(celSoft, 0.0, 1.0) * 0.5 + 0.001;
+            float ce = smoothstep(0.5 - csoft, 0.5 + csoft, cfr);
+            float band = saturate((cfl + ce) / steps);
+            clab.x = band;
+            clab.y *= 1.0 + celChroma;
+            clab.z *= 1.0 + celChroma;
+            float3 cel = OklabToRgb(clab);
+            if (celTint > 0.0) {
+                float dk = pow(1.0 - band, 2.0);
+                cel = lerp(cel, cel * float3(celTintR, celTintG, celTintB), saturate(celTint) * dk);
+            }
+            c = lerp(c, cel, saturate(celAmount) * cz);
+        }
+    }
+
+    if (inkAmount > 0.0) {
+        float zi = ZoneMask(zoneInk, lin, scopeSplit, scopeSoft);
+        if (zi > 0.001) {
+            float2 ipx = float2(texelX, texelY);
+            float2 ab = inkTex.Sample(samp, cuv).rg;
+            float ink = saturate(-tanh(inkSoft * (ab.x - inkTau * ab.y - inkThresh)));
+            float lx = inkTex.Sample(samp, cuv + float2(ipx.x, 0.0)).x
+                     - inkTex.Sample(samp, cuv - float2(ipx.x, 0.0)).x;
+            float ly = inkTex.Sample(samp, cuv + float2(0.0, ipx.y)).x
+                     - inkTex.Sample(samp, cuv - float2(0.0, ipx.y)).x;
+            float mag = length(float2(lx, ly)) * 0.5;
+            if (inkGate > 0.0) ink *= saturate((mag - inkGate) / max(inkGate, 1e-4));
+            if (inkCoherence > 0.0 && mag > 1e-6) {
+                float2 tang = float2(-ly, lx) / mag;
+                float acc = ink, wsum = 1.0;
+                [unroll] for (int ci = 1; ci <= 3; ci++) {
+                    float w = 1.0 - (float)ci * 0.25;
+                    float2 off = tang * ipx * (float)ci * inkCoherence * 2.5;
+                    [unroll] for (int cs = 0; cs < 2; cs++) {
+                        float2 sab = inkTex.Sample(samp, cuv + (cs == 0 ? off : -off)).rg;
+                        acc += saturate(-tanh(inkSoft * (sab.x - inkTau * sab.y - inkThresh))) * w;
+                        wsum += w;
+                    }
+                }
+                ink = acc / wsum;
+            }
+            ink = saturate(ink * inkAmount) * zi;
+            if (inkPaper > 0.0)
+                c = lerp(c, lerp(c, float3(1.0, 1.0, 1.0), 0.86), inkPaper * zi);
+            c = lerp(c, c * float3(inkR, inkG, inkB), ink);
+        }
+    }
+
+    if (halftoneAmt > 0.0) {
+        float hz = ZoneMask(zoneHalftone, lin, scopeSplit, scopeSoft);
+        if (hz > 0.001) {
+            float2 hpx = i.uv / max(float2(texelX, texelY), 1e-6);
+            float hpitch = max(halftonePitch, 1.5);
+            float hsoft = max(halftoneSoft * 0.5, 1e-3);
+            float3 hpaper = float3(htPaperR, htPaperG, htPaperB);
+            float3 hc;
+            if (halftoneMode == 1) {
+                float3 hangs = float3(15.0, 75.0, 0.0);
+                hc = hpaper;
+                [unroll] for (int hk = 0; hk < 3; hk++) {
+                    float ha2 = radians(hangs[hk]);
+                    float hc2 = cos(ha2), hs2 = sin(ha2);
+                    float2 hq = float2(hpx.x * hc2 - hpx.y * hs2,
+                                       hpx.x * hs2 + hpx.y * hc2) / hpitch;
+                    float hd = length(frac(hq) - 0.5) * 2.0;
+                    float hamt = saturate(1.0 - c[hk]);
+                    hc[hk] *= 1.0 - saturate((sqrt(hamt) - hd) / hsoft + 0.5);
+                }
+            } else {
+                float ha = radians(halftoneAngle);
+                float hca = cos(ha), hsa = sin(ha);
+                float2 hq = float2(hpx.x * hca - hpx.y * hsa,
+                                   hpx.x * hsa + hpx.y * hca) / hpitch;
+                float hd = (halftoneMode == 2) ? abs(frac(hq.y) - 0.5) * 2.0
+                                               : length(frac(hq) - 0.5) * 2.0;
+                float hamt = saturate(1.0 - Luma(c));
+                float hcov = saturate((sqrt(hamt) - hd) / hsoft + 0.5);
+                hc = lerp(hpaper, float3(htInkR, htInkG, htInkB), hcov);
+            }
+            c = lerp(c, hc, saturate(halftoneAmt) * hz);
+        }
+    }
+
     float3 glowPre = c;
     if (bloomAmount > 0.0) {
         float3 bl = bloomTex.Sample(samp, cuv).rgb; if (swapRB != 0) bl = bl.bgr;
@@ -3559,100 +3892,8 @@ float4 PS(VSOut i) : SV_Target {
         c = lerp(c, c * 0.35 + hud * 0.015, smoothstep(0.42, 0.72, length(P)) * hudChroma);
     }
 
-    [loop] for (int Li = 0; Li < 8; Li++) {
-        int bi = Li * 6;
-        float4 ea = elem[bi + 0], eb = elem[bi + 1], ecol = elem[bi + 2], ef = elem[bi + 3], eg = elem[bi + 4];
-        float4 erow = elem[bi + 5];
-        int eblend = (int)(erow.x + 0.5);
-        int eflags = (int)(erow.y + 0.5);
-        float efeath = erow.z;
-        int etype = (int)(ea.x + 0.5);
-        float einten = ecol.w;
-        if (etype == 0 || abs(einten) <= 0.001) continue;
-        float emask = (ef.y > 0.5 || hasDepth == 0) ? 1.0 : smoothstep(bgRecolorStart, bgRecolorStart + max(bgRecolorFeather, 0.003), lin);
-        emask *= MaskFor((((eflags >> 4) & 255) << 3) | (((eflags >> 12) & 3) << 11));
-        if (emask <= 0.001) continue;
-        float2 Pe = i.uv - float2(0.5 + ea.y, 0.5 + ea.z); Pe.x *= asp;
-        float erot = eb.y + time * eb.z;
-        float ecs = cos(erot), esn = sin(erot);
-        Pe = float2(Pe.x * ecs - Pe.y * esn, Pe.x * esn + Pe.y * ecs);
-        float er = max(ea.w, 0.008), eh = max(eb.x, 0.006), et = max(eb.w, 0.002);
-        float esides = clamp(ef.z, 3.0, 12.0), efill = ef.x;
-        float esy = (ef.w > 0.001) ? ef.w : er;
-        float2 aPe = abs(Pe);
-        float2 Pr = float2(Pe.x, Pe.y * (er / max(esy, 0.008)));
-        float2 aPr = abs(Pr);
-        float cov = 0.0;
-        float sd = 1e9;
-        if (etype == 18) {
-            float2 dims = MemeDims(Li);
-            float ia = (dims.y > 0.5) ? dims.x / dims.y : 1.0;
-            float ehh = (ef.w > 0.001) ? esy : er / max(ia, 0.01);
-            int fit = (eflags >> 2) & 3;
-
-            float2 q = float2(Pe.x / max(er, 1e-4), -Pe.y / max(ehh, 1e-4)) * 0.5 + 0.5;
-            float2 iuv = q;
-            bool inside = true;
-            if (fit == 3) {
-                iuv = frac(q);
-            } else {
-                if (fit != 2) {
-                    float boxA = max(er, 1e-4) / max(ehh, 1e-4);
-                    float2 sc = (fit == 0)
-                        ? ((ia > boxA) ? float2(1.0, ia / boxA) : float2(boxA / ia, 1.0))
-                        : ((ia > boxA) ? float2(boxA / ia, 1.0) : float2(1.0, ia / boxA));
-                    iuv = (q - 0.5) * sc + 0.5;
-                }
-                inside = (q.x >= 0.0 && q.x <= 1.0 && q.y >= 0.0 && q.y <= 1.0)
-                      && (iuv.x >= 0.0 && iuv.x <= 1.0 && iuv.y >= 0.0 && iuv.y <= 1.0);
-            }
-            if (!inside) continue;
-
-            if ((eflags & 1) != 0) iuv.x = 1.0 - iuv.x;
-            if ((eflags & 2) != 0) iuv.y = 1.0 - iuv.y;
-
-            float2 fp = float2(texelX * asp / max(2.0 * er, 1e-4), texelY / max(2.0 * ehh, 1e-4));
-            float minif = max(fp.x * max(dims.x, 1.0), fp.y * max(dims.y, 1.0));
-            float4 img = SampleMemeAA(Li, iuv, fp, max(log2(max(minif, 1.0)), 0.0), minif > 1.35);
-
-            float ia2 = img.a * emask;
-            if (efeath > 0.0005 && fit != 3) {
-                float2 dq = min(q, 1.0 - q);
-                ia2 *= smoothstep(0.0, max(efeath, 1e-4), min(dq.x, dq.y));
-            }
-            float3 isrc = img.rgb * ecol.rgb;
-            if (eblend == 0 || eblend == 1) c = lerp(c, isrc, ia2 * saturate(einten));
-            else if (eblend == 2) c += isrc * ia2 * einten;
-            else c = ElemBlend(c, isrc, ia2 * saturate(abs(einten)), eblend);
-            continue;
-        }
-        if (etype == 1) { sd = length(Pr) - er; cov = efill > 0.5 ? smoothstep(er, er * 0.98, length(Pr)) : smoothstep(et, 0.0, abs(sd)); }
-        else if (etype == 2) { sd = length(Pr) - er; cov = smoothstep(er, er * 0.98, length(Pr)); }
-        else if (etype == 3) { sd = NgonSD(Pr, er, esides); cov = efill > 0.5 ? smoothstep(0.004, -0.004, sd) : smoothstep(et, 0.0, abs(sd)); }
-        else if (etype == 4) { float sg = 6.2831853 / esides; float k = atan2(Pr.y, Pr.x); k = k - sg * floor(k / sg + 0.5); sd = length(Pr) - lerp(er, er * 0.45, abs(k) / (sg * 0.5)); cov = efill > 0.5 ? smoothstep(0.004, -0.004, sd) : smoothstep(et, 0.0, abs(sd)); }
-        else if (etype == 5) { float arm = er * 0.28; float2 q1 = aPr - float2(er, arm); float2 q2 = aPr - float2(arm, er); sd = min(length(max(q1, 0.0)) + min(max(q1.x, q1.y), 0.0), length(max(q2, 0.0)) + min(max(q2.x, q2.y), 0.0)); cov = efill > 0.5 ? smoothstep(0.004, -0.004, sd) : smoothstep(et, 0.0, abs(sd)); }
-        else if (etype == 6) { float2 q = aPe - float2(er, esy); sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0); cov = efill > 0.5 ? smoothstep(0.004, -0.004, sd) : smoothstep(et, 0.0, abs(sd)); }
-        else if (etype == 7) { float ang = atan2(Pr.x, -Pr.y); float av = smoothstep(3.1415927 * saturate(esides / 12.0) + 0.06, 3.1415927 * saturate(esides / 12.0) - 0.02, abs(ang)); sd = abs(length(Pr) - er) + (1.0 - av) * 1.0; cov = (efill > 0.5 ? smoothstep(er, er * 0.97, length(Pr)) : smoothstep(et, 0.0, abs(length(Pr) - er))) * av; }
-        else if (etype == 8) { sd = SegSD(Pe, float2(-er, 0.0), float2(er, 0.0)); cov = smoothstep(et, 0.0, sd); }
-        else if (etype == 9) { float bl = min(0.055, er * 0.5); float2 bc = float2(er * asp, eh); cov = max(smoothstep(et, 0.0, SegSD(aPe, float2(bc.x - bl, bc.y), bc)), smoothstep(et, 0.0, SegSD(aPe, float2(bc.x, bc.y - bl), bc))); }
-        else if (etype == 10) { float rd = length(Pr); float ring = smoothstep(et * 1.3, 0.0, abs(rd - er)); float dotc = smoothstep(et * 1.6, 0.0, rd - et); float tv = smoothstep(et, 0.0, SegSD(float2(Pr.x, abs(Pr.y)), float2(0.0, er * 1.25), float2(0.0, er * 1.7))); float th2 = smoothstep(et, 0.0, SegSD(float2(aPr.x, Pr.y), float2(er * 1.25, 0.0), float2(er * 1.7, 0.0))); cov = ring + dotc + tv + th2; }
-        else if (etype == 11) { float rd = length(Pr); if (rd < er * 1.12) { cov = smoothstep(et, 0.0, abs(rd - er)); cov = max(cov, smoothstep(et, 0.0, abs(rd - er * 0.6)) * 0.7); cov = max(cov, smoothstep(et, 0.0, abs(Pr.x)) * step(rd, er) * 0.6); cov = max(cov, smoothstep(et, 0.0, abs(Pr.y)) * step(rd, er) * 0.6); float da = frac((atan2(Pr.y, Pr.x) - time * 1.6) / 6.2831853); cov = max(cov, (1.0 - da) * step(rd, er) * 0.5); } }
-        else if (etype == 12) { float per = max(eh, 0.015); float idx = floor(Pe.x / per + 0.5); float mj = (fmod(abs(idx), 5.0) < 0.5) ? 1.0 : 0.0; float tl = lerp(0.012, 0.024, mj); float within = step(0.0, Pe.y) * step(Pe.y, tl) * step(abs(Pe.x), er); cov = smoothstep(et, 0.0, abs(Pe.x - idx * per)) * within; cov = max(cov, smoothstep(et, 0.0, SegSD(Pe, float2(-0.016, -0.03), float2(0.0, -0.008)))); cov = max(cov, smoothstep(et, 0.0, SegSD(Pe, float2(0.016, -0.03), float2(0.0, -0.008)))); }
-        else if (etype == 13) { [unroll] for (int tb = 0; tb < 4; tb++) { float ln = er * (0.5 + 0.5 * frac(sin((float)tb * 12.7) * 43.0)); float2 a2 = float2(0.0, (float)tb * 0.022); cov = max(cov, smoothstep(et, 0.0, SegSD(Pe, a2, a2 + float2(ln, 0.0)))); } }
-        else if (etype == 14) { float2 Pt = float2(Pe.x, Pe.y * (1.0 + eh * 4.0)); float rd = length(Pt); cov = smoothstep(er, er * 0.88, rd) * 0.3 + smoothstep(et * 3.0, 0.0, abs(rd - er)); }
-        else if (etype == 15) { float2 Pt = float2(Pe.x, Pe.y * (1.0 + eh * 4.0)); float rd = length(Pt); float inr = er * 0.5; cov = smoothstep(er, er * 0.9, rd) * smoothstep(inr, inr * 1.15, rd) * 0.3 + max(smoothstep(et * 3.0, 0.0, abs(rd - er)), smoothstep(et * 3.0, 0.0, abs(rd - inr))); }
-        else if (etype == 16) { float2 Pt = float2(Pe.x, Pe.y * (1.0 + eh * 4.0)); float rd = length(Pt); float cang = atan2(Pt.x, -Pt.y); float hf = 3.1415927 * saturate(esides / 12.0); float within = smoothstep(hf + 0.03, hf - 0.03, abs(cang)) * smoothstep(er, er * 0.97, rd); cov = within * 0.3 + within * smoothstep(et * 3.0, 0.0, abs(rd - er)); }
-        else if (etype == 17) { float2 q = abs(Pe) - float2(er, er * 2.6); float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0); cov = smoothstep(0.0, -0.008, d) * 0.3 + smoothstep(et * 3.0, 0.0, abs(d)); }
-        float eglow = eg.x;
-        if (eglow > 0.001 && sd < 1e8) {
-            float egw = (eg.y > 0.0005) ? eg.y : 0.045;
-            cov = max(cov, saturate(eglow) * exp(-abs(sd) / egw));
-        }
-        if (efeath > 0.0005 && sd < 1e8) cov = max(cov, smoothstep(efeath, 0.0, max(sd, 0.0)));
-        cov = saturate(cov) * emask;
-        if (eblend == 0 || eblend == 2) c += ecol.rgb * cov * einten;
-        else c = ElemBlend(c, ecol.rgb, cov * saturate(abs(einten)), eblend);
-    }
+    bool elemLateDepth = false;
+    DrawElements(1, i.uv, asp, lin, c, elemLateDepth);
 
     if (enForeground != 0) {
         float cov = clamp(fgPlaceSize, 0.0, 0.98);
@@ -3965,13 +4206,18 @@ float4 PS(VSOut i) : SV_Target {
         return float4(m, 1.0);
     }
 
+    if (ditherAmt > 0.0) {
+        float2 px = i.uv / max(float2(texelX, texelY), 1e-6);
+        float n = Hash21(px + 0.137) - Hash21(px + 7.531);
+        c += n * ditherAmt * (1.0 / 255.0);
+    }
     return float4(saturate(c), saturate(outA));
 }";
 
     private const string BloomHlsl = @"
 cbuffer B : register(b0) {
     float texelX; float texelY; float dirX; float dirY;
-    float threshold; float radius; float bpad0; float bpad1;
+    float threshold; float radius; float depthLo; float depthRangeInv;
 };
 Texture2D src : register(t0);
 SamplerState samp : register(s0);
@@ -3996,6 +4242,34 @@ float4 BlurPS(VSOut i) : SV_Target {
     return float4(s, 1.0);
 }
 
+float4 InkPS(VSOut i) : SV_Target {
+    float2 cu = float2(i.uv.x, 1.0 - i.uv.y);
+    float2 ax = float2(dirX, dirY) * float2(texelX, texelY);
+    float s1 = max(radius, 0.3);
+    float s2 = s1 * 1.6;
+    float narrow = 0.0, wide = 0.0, wsum = 0.0;
+    [unroll] for (int j = -4; j <= 4; j++) {
+        float fj = (float)j;
+        float w = exp(-fj * fj / 4.5);
+        float2 o1 = ax * (fj * s1 / 1.5);
+        float2 o2 = ax * (fj * s2 / 1.5);
+        if (threshold < 0.5) {
+            narrow += dot(src.Sample(samp, cu + o1).rgb, float3(0.299, 0.587, 0.114)) * w;
+            wide   += dot(src.Sample(samp, cu + o2).rgb, float3(0.299, 0.587, 0.114)) * w;
+        } else {
+            narrow += src.Sample(samp, cu + o1).x * w;
+            wide   += src.Sample(samp, cu + o2).y * w;
+        }
+        wsum += w;
+    }
+    return float4(narrow / wsum, wide / wsum, 0.0, 1.0);
+}
+
+float4 DepthCopyPS(VSOut i) : SV_Target {
+    float2 cu = float2(i.uv.x, 1.0 - i.uv.y) * float2(dirX, dirY);
+    return float4(src.Sample(samp, cu).r, 0.0, 0.0, 1.0);
+}
+
 float4 GodrayPS(VSOut i) : SV_Target {
     float2 cu = float2(i.uv.x, 1.0 - i.uv.y);
     float2 light = float2(dirX, dirY);
@@ -4018,7 +4292,7 @@ float4 HaloMaskPS(VSOut i) : SV_Target {
     float2 cu = float2(i.uv.x, 1.0 - i.uv.y) * float2(dirX, dirY);
     float rz = src.Sample(samp, cu).r;
     float z = 1.0 - rz;
-    float lin = z / (1000.0 - z * 999.0);
+    float lin = saturate((z / (1000.0 - z * 999.0) - depthLo) * depthRangeInv);
     float m = 1.0 - smoothstep(threshold, threshold + 0.05, lin);
     return float4(m, m, m, 1.0);
 }";
@@ -4029,6 +4303,8 @@ float4 HaloMaskPS(VSOut i) : SV_Target {
     private ID3D11PixelShader _ps = null!;
     private ID3D11PixelShader _brightPs = null!;
     private ID3D11PixelShader _blurPs = null!;
+    private ID3D11PixelShader _inkPs = null!;
+    private ID3D11PixelShader _depthCopyPs = null!;
     private ID3D11PixelShader _godrayPs = null!;
     private ID3D11PixelShader _haloMaskPs = null!;
     private ID3D11Buffer _bloomCbuf = null!;
@@ -4044,9 +4320,20 @@ float4 HaloMaskPS(VSOut i) : SV_Target {
     private int _w, _h;
     private ID3D11Texture2D? _staging;
     private int _stagingW, _stagingH;
+    private ID3D11Texture2D? _depthStats;
+    private int _depthStatsW, _depthStatsH;
+    private float[] _depthSamples = new float[0];
     private ID3D11Texture2D? _bloomTexA, _bloomTexB;
     private ID3D11RenderTargetView? _bloomRtvA, _bloomRtvB;
     private ID3D11ShaderResourceView? _bloomSrvA, _bloomSrvB;
+    private int _depthSnapW, _depthSnapH;
+    private ID3D11Texture2D? _depthSnapTex;
+    private ID3D11RenderTargetView? _depthSnapRtv;
+    private ID3D11ShaderResourceView? _depthSnapSrv;
+    private ID3D11Texture2D? _inkTexI, _inkTexJ;
+    private ID3D11RenderTargetView? _inkRtvI, _inkRtvJ;
+    private ID3D11ShaderResourceView? _inkSrvI, _inkSrvJ;
+    private int _fullW, _fullH;
     private ID3D11Texture2D? _blurTexC, _blurTexD;
     private ID3D11RenderTargetView? _blurRtvC, _blurRtvD;
     private ID3D11ShaderResourceView? _blurSrvC, _blurSrvD;
@@ -4089,6 +4376,8 @@ float4 HaloMaskPS(VSOut i) : SV_Target {
         _ps = _device.CreatePixelShader(ShaderBytes("Hlsl", "PS", Hlsl, "ps_5_0"));
         _brightPs = _device.CreatePixelShader(ShaderBytes("BloomHlsl", "BrightPS", BloomHlsl, "ps_5_0"));
         _blurPs = _device.CreatePixelShader(ShaderBytes("BloomHlsl", "BlurPS", BloomHlsl, "ps_5_0"));
+        _inkPs = _device.CreatePixelShader(ShaderBytes("BloomHlsl", "InkPS", BloomHlsl, "ps_5_0"));
+        _depthCopyPs = _device.CreatePixelShader(ShaderBytes("BloomHlsl", "DepthCopyPS", BloomHlsl, "ps_5_0"));
         _godrayPs = _device.CreatePixelShader(ShaderBytes("BloomHlsl", "GodrayPS", BloomHlsl, "ps_5_0"));
         _haloMaskPs = _device.CreatePixelShader(ShaderBytes("BloomHlsl", "HaloMaskPS", BloomHlsl, "ps_5_0"));
         _bloomCbuf = _device.CreateBuffer(new BufferDescription(
@@ -4169,14 +4458,30 @@ float4 HaloMaskPS(VSOut i) : SV_Target {
         _haloSrvH?.Dispose(); _haloRtvH?.Dispose(); _haloTexH?.Dispose();
         (_haloTexG, _haloRtvG, _haloSrvG) = MakeRtTexture(_bloomW, _bloomH);
         (_haloTexH, _haloRtvH, _haloSrvH) = MakeRtTexture(_bloomW, _bloomH);
+
+        _inkSrvI?.Dispose(); _inkRtvI?.Dispose(); _inkTexI?.Dispose();
+        _inkSrvJ?.Dispose(); _inkRtvJ?.Dispose(); _inkTexJ?.Dispose();
+        _fullW = w; _fullH = h;
+        (_inkTexI, _inkRtvI, _inkSrvI) = MakeRtTexture(w, h);
+        (_inkTexJ, _inkRtvJ, _inkSrvJ) = MakeRtTexture(w, h);
+
     }
 
-    private (ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView) MakeRtTexture(int w, int h)
+    private void EnsureDepthSnap(int w, int h)
+    {
+        if (_depthSnapTex != null && _depthSnapW == w && _depthSnapH == h) return;
+        _depthSnapSrv?.Dispose(); _depthSnapRtv?.Dispose(); _depthSnapTex?.Dispose();
+        (_depthSnapTex, _depthSnapRtv, _depthSnapSrv) = MakeRtTexture(w, h, Format.R32_Float);
+        _depthSnapW = w; _depthSnapH = h;
+    }
+
+    private (ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView) MakeRtTexture(
+        int w, int h, Format fmt = Format.R8G8B8A8_UNorm)
     {
         var tex = _device.CreateTexture2D(new Texture2DDescription
         {
             Width = (uint)w, Height = (uint)h, MipLevels = 1, ArraySize = 1,
-            Format = Format.R8G8B8A8_UNorm,
+            Format = fmt,
             SampleDescription = new SampleDescription(1, 0),
             Usage = ResourceUsage.Default,
             BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
@@ -4278,6 +4583,8 @@ float4 HaloMaskPS(VSOut i) : SV_Target {
             if (fullblur) RenderFullBlur(colorSrv, p);
             if (anam) RenderAnamorphic(colorSrv, p);
             if (halo) RenderHalo(depthSrv!, p);
+            bool ink = p.InkAmount > 0f;
+            if (ink) RenderInk(colorSrv, p);
 
             c.UpdateSubresource(p, _cbuf);
 
@@ -4291,6 +4598,7 @@ float4 HaloMaskPS(VSOut i) : SV_Target {
             if (fullblur) c.PSSetShaderResource(4, _blurSrvC!);
             if (anam) c.PSSetShaderResource(5, _anamSrvE!);
             if (halo) c.PSSetShaderResource(6, _haloSrvG!);
+            if (ink) c.PSSetShaderResource(15, _inkSrvI!);
             for (int mi = 0; mi < 8; mi++) c.PSSetShaderResource((uint)(7 + mi), memeSrvs[mi] ?? _fallbackSrv);
             c.PSSetConstantBuffer(0, _cbuf);
             c.Draw(3, 0);
@@ -4353,7 +4661,7 @@ float4 HaloMaskPS(VSOut i) : SV_Target {
         c.RSSetViewport(new Viewport(0, 0, _bloomW, _bloomH, 0f, 1f));
         c.PSSetConstantBuffer(0, _bloomCbuf);
 
-        SetBloomCb(p.DepthUvScaleX, p.DepthUvScaleY, p.HaloSplit, 0f);
+        SetBloomCb(p.DepthUvScaleX, p.DepthUvScaleY, p.HaloSplit, 0f, p.DepthLo, p.DepthRangeInv);
         c.OMSetRenderTargets(_haloRtvG!);
         c.PSSetShader(_haloMaskPs);
         c.PSSetShaderResource(0, depthSrv);
@@ -4425,6 +4733,148 @@ float4 HaloMaskPS(VSOut i) : SV_Target {
         c.Draw(3, 0);
     }
 
+    private void RenderInk(ID3D11ShaderResourceView colorSrv, in Params p)
+    {
+        var c = _immediate;
+        c.RSSetViewport(new Viewport(0, 0, _fullW, _fullH, 0f, 1f));
+        c.PSSetConstantBuffer(0, _bloomCbuf);
+        c.PSSetShader(_inkPs);
+        float r = Math.Max(0.3f, p.InkRadius * _resScale);
+
+        SetBloomCbFull(1f, 0f, 0f, r);
+        c.OMSetRenderTargets(_inkRtvJ!);
+        c.PSSetShaderResource(0, colorSrv);
+        c.Draw(3, 0);
+
+        SetBloomCbFull(0f, 1f, 1f, r);
+        c.OMSetRenderTargets(_inkRtvI!);
+        c.PSSetShaderResource(0, _inkSrvJ!);
+        c.Draw(3, 0);
+    }
+
+    public nint DepthSnapshotSrv => _depthSnapSrv?.NativePointer ?? 0;
+
+    public (float Lo, float Hi) DepthRange { get; private set; } = (0f, 1f);
+
+    private unsafe void MeasureDepthRange()
+    {
+        DepthRange = (0f, 1f);
+        if (_depthSnapTex == null || _depthSnapW <= 0 || _depthSnapH <= 0) return;
+        int sw = _depthSnapW, sh = _depthSnapH;
+
+        if (_depthStats == null || _depthStatsW != sw || _depthStatsH != sh)
+        {
+            _depthStats?.Dispose();
+            _depthStats = _device.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)sw, Height = (uint)sh, MipLevels = 1, ArraySize = 1,
+                Format = Format.R32_Float,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Staging,
+                BindFlags = BindFlags.None,
+                CPUAccessFlags = CpuAccessFlags.Read,
+            });
+            _depthStatsW = sw; _depthStatsH = sh;
+        }
+
+        var c = _immediate;
+        c.CopyResource(_depthStats, _depthSnapTex);
+        var map = c.Map(_depthStats, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+        int n = 0;
+        try
+        {
+            int sx = Math.Max(1, sw / 240), sy = Math.Max(1, sh / 135);
+            int cap = (sw / sx + 1) * (sh / sy + 1);
+            if (_depthSamples.Length < cap) _depthSamples = new float[cap];
+
+            for (int y = 0; y < sh; y += sy)
+            {
+                float* row = (float*)(map.DataPointer + y * (int)map.RowPitch);
+                for (int x = 0; x < sw; x += sx)
+                {
+                    float z = 1f - row[x];
+                    float v = z / (1000f - z * 999f);
+                    if (v < 0.999f) _depthSamples[n++] = v;
+                }
+            }
+        }
+        finally
+        {
+            c.Unmap(_depthStats, 0);
+        }
+
+        if (n < 256) return;
+        Array.Sort(_depthSamples, 0, n);
+        float lo = _depthSamples[(int)(n * 0.01f)];
+        float hi = _depthSamples[(int)(n * 0.99f)];
+        float pad = (hi - lo) * 0.05f;
+        lo = Math.Max(0f, lo - pad); hi += pad;
+        if (hi - lo < 0.0015f) return;
+        DepthRange = (lo, hi);
+    }
+
+    public nint SnapshotDepth(nint depthSrvPtr, float scaleX, float scaleY, int w, int h)
+    {
+        if (depthSrvPtr == 0 || w <= 0 || h <= 0) return 0;
+        EnsureDepthSnap(w, h);
+        var c = _immediate;
+        using var depthSrv = new ID3D11ShaderResourceView(depthSrvPtr);
+        depthSrv.AddRef();
+        var oldRtvs = new ID3D11RenderTargetView[1];
+        c.OMGetRenderTargets(1, oldRtvs, out var oldDsv);
+        try
+        {
+            c.OMSetBlendState(null!);
+            c.RSSetState(_raster);
+            c.OMSetDepthStencilState(_depthOff, 0);
+            c.VSSetShader(_vs);
+            c.PSSetSampler(0, _sampler);
+            c.IASetInputLayout(null);
+            c.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+            c.RSSetViewport(new Viewport(0, 0, _depthSnapW, _depthSnapH, 0f, 1f));
+            c.PSSetConstantBuffer(0, _bloomCbuf);
+            c.PSSetShader(_depthCopyPs);
+            SetBloomCbFull(scaleX, scaleY, 0f, 1f);
+            c.OMSetRenderTargets(_depthSnapRtv!);
+            c.PSSetShaderResource(0, depthSrv);
+            c.Draw(3, 0);
+        }
+        finally
+        {
+            c.OMSetRenderTargets(1, oldRtvs, oldDsv);
+            oldRtvs[0]?.Dispose();
+            oldDsv?.Dispose();
+        }
+        MeasureDepthRange();
+        return _depthSnapSrv!.NativePointer;
+    }
+
+    private void SetBloomCbFull(float dirX, float dirY, float threshold, float radius)
+    {
+        var bp = new BloomParams
+        {
+            TexelX = 1f / Math.Max(1, _fullW),
+            TexelY = 1f / Math.Max(1, _fullH),
+            DirX = dirX,
+            DirY = dirY,
+            Threshold = threshold,
+            Radius = radius,
+        };
+        _immediate.UpdateSubresource(bp, _bloomCbuf);
+    }
+
+    private void SetBloomCb(float dirX, float dirY, float threshold, float radius,
+                            float depthLo, float depthRangeInv)
+    {
+        var bp = new BloomParams
+        {
+            TexelX = 1f / _bloomW, TexelY = 1f / _bloomH,
+            DirX = dirX, DirY = dirY, Threshold = threshold, Radius = radius,
+            DepthLo = depthLo, DepthRangeInv = depthRangeInv,
+        };
+        _immediate.UpdateSubresource(bp, _bloomCbuf);
+    }
+
     private void SetBloomCb(float dirX, float dirY, float threshold, float radius)
     {
         var bp = new BloomParams
@@ -4458,7 +4908,13 @@ float4 HaloMaskPS(VSOut i) : SV_Target {
         _anamSrvF?.Dispose(); _anamRtvF?.Dispose(); _anamTexF?.Dispose();
         _haloSrvG?.Dispose(); _haloRtvG?.Dispose(); _haloTexG?.Dispose();
         _haloSrvH?.Dispose(); _haloRtvH?.Dispose(); _haloTexH?.Dispose();
+        _inkSrvI?.Dispose(); _inkRtvI?.Dispose(); _inkTexI?.Dispose();
+        _inkSrvJ?.Dispose(); _inkRtvJ?.Dispose(); _inkTexJ?.Dispose();
+        _depthSnapSrv?.Dispose(); _depthSnapRtv?.Dispose(); _depthSnapTex?.Dispose();
+        _depthStats?.Dispose();
+        _depthCopyPs?.Dispose();
         _bloomCbuf?.Dispose(); _brightPs?.Dispose(); _blurPs?.Dispose(); _godrayPs?.Dispose(); _haloMaskPs?.Dispose();
+        _inkPs?.Dispose();
         _outSrv?.Dispose(); _rtv?.Dispose(); _outTex?.Dispose();
         _depthOff?.Dispose(); _raster?.Dispose();
         _cbuf?.Dispose(); _sampler?.Dispose(); _ps?.Dispose(); _vs?.Dispose();

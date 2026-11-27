@@ -8,6 +8,7 @@
 #   python tools/check_shaders.py --asm out/         # also emit disassembly
 #   python tools/check_shaders.py --asm a/ --base b/ # prove a refactor is a no-op
 #   python tools/check_shaders.py --out dir/         # build step: emit .cso only
+#   python tools/check_shaders.py --out dir/ --fast  # /Od: 66s instead of ~30 min
 #
 # --out is what the csproj calls. The PS entry takes ~90s to compile, so doing it
 # at build time instead of on the first GPose frame is the difference between a
@@ -25,7 +26,8 @@ SRC = os.path.join(ROOT, "plugin", "src", "GpuRenderer.cs")
 SHADERS = {
     "Hlsl": [("VS", "vs_5_0"), ("PS", "ps_5_0")],
     "BloomHlsl": [("BrightPS", "ps_5_0"), ("BlurPS", "ps_5_0"),
-                  ("GodrayPS", "ps_5_0"), ("HaloMaskPS", "ps_5_0")],
+                  ("GodrayPS", "ps_5_0"), ("HaloMaskPS", "ps_5_0"),
+                  ("InkPS", "ps_5_0"), ("DepthCopyPS", "ps_5_0")],
 }
 
 def find_fxc():
@@ -143,6 +145,22 @@ def cbuf_reads(asm):
     return hits
 
 argv = sys.argv[1:]
+# fxc's OPTIMIZER is essentially the entire cost of this step. Measured on the main PS:
+#
+#     /Od      66 s    66199 instruction slots
+#     /O0    2164 s    36087
+#     /O3    ~1560 s   35814         (what a normal build pays; read off the shipped .asm)
+#
+# /Od is not a lower optimisation level, it is no optimiser at all, and it is the only
+# setting that does not pay. The bytecode is 1.8x longer statically, but most of this
+# shader is branches that are switched off, and since the preview became a snapshot the
+# thing runs a handful of times per plate rather than sixty times a second -- so a longer
+# shader costs almost nothing where it used to cost everything.
+#
+# Not the default: a build someone else runs should still be optimised. This is for the
+# edit-build-look loop, where thirty minutes a try is the thing stopping the work.
+fast = "--fast" in argv
+opt_flag = "/Od" if fast else "/O3"
 outdir = argv[argv.index("--asm") + 1] if "--asm" in argv else None
 basedir = argv[argv.index("--base") + 1] if "--base" in argv else None
 csodir = argv[argv.index("--out") + 1] if "--out" in argv else None
@@ -160,6 +178,8 @@ failures, compared = 0, 0
 for const_name, entries in SHADERS.items():
     hlsl = extract(src, const_name)
     path = os.path.join(work, const_name + ".hlsl")
+    if const_name == "Hlsl" and fast:
+        print("  (--fast: %s, unoptimised -- do not ship this build)" % opt_flag)
     open(path, "w", encoding="utf-8").write(hlsl)
     print("%s: %d lines" % (const_name, len(hlsl.splitlines())))
 
@@ -172,7 +192,14 @@ for const_name, entries in SHADERS.items():
     # The layout check below still runs against the cached disassembly, which is the
     # part that matters -- a C# struct edit with unchanged HLSL is exactly the case that
     # breaks the positional cbuffer mapping, and it is still caught.
-    digest = hashlib.sha256(hlsl.encode("utf-8")).hexdigest()
+    # The flag is part of the cache key, or a --fast build leaves unoptimised .cso files
+    # behind and the next release build sees a matching hash and ships them -- the same
+    # silent-stale-bytecode trap the MSBuild Inputs/Outputs check once set. Only --fast
+    # perturbs it, so the optimised digest keeps its old value and an existing cache is
+    # not thrown away just for adding the option. Either direction still recompiles,
+    # which is the part that matters.
+    keyed = hlsl if not fast else opt_flag + "|" + hlsl
+    digest = hashlib.sha256(keyed.encode("utf-8")).hexdigest()
     stamp = os.path.join(work, const_name + ".hash")
     try:
         cached = open(stamp).read().strip() == digest
@@ -187,7 +214,8 @@ for const_name, entries in SHADERS.items():
             ok = True
             print("  [skip] %-12s %s  (HLSL unchanged)" % (entry, target))
         else:
-            cmd = [fxc, "/nologo", "/T", target, "/E", entry, path, "/Fo", cso_path]
+            cmd = [fxc, "/nologo", opt_flag, "/T", target, "/E", entry, path,
+                   "/Fo", cso_path]
             if want_asm:
                 cmd += ["/Fc", asm_path]
             proc = subprocess.run(cmd, capture_output=True, text=True)

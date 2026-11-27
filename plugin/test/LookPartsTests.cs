@@ -18,6 +18,14 @@ public class LookPartsTests
     [InlineData("HudRadar", LookStore.Part.Fx)]
     [InlineData("VhsStatic", LookStore.Part.Fx)]
     [InlineData("UwCaustic", LookStore.Part.Fx)]
+    [InlineData("EnInk", LookStore.Part.Fx)]
+    [InlineData("InkAmount", LookStore.Part.Fx)]
+    [InlineData("EnHalftone", LookStore.Part.Fx)]
+    [InlineData("HtPaperR", LookStore.Part.Fx)]
+    [InlineData("EnCel", LookStore.Part.Fx)]
+    [InlineData("CelTintB", LookStore.Part.Fx)]
+    [InlineData("EnTechnicolor", LookStore.Part.Fx)]
+    [InlineData("Techni2Sat", LookStore.Part.Fx)]
     [InlineData("FisheyeAmt", LookStore.Part.Camera)]
     [InlineData("SoftBlurRadius", LookStore.Part.Background)]
     [InlineData("BgBTopR", LookStore.Part.Background)]
@@ -102,6 +110,10 @@ public class LookPartsTests
     [InlineData("ZoneGlow", LookStore.Part.Light)]
     [InlineData("ZoneFinal", LookStore.Part.Grade)]
     [InlineData("ZoneGrade", LookStore.Part.Grade)]
+    [InlineData("ZoneInk", LookStore.Part.Fx)]
+    [InlineData("ZoneHalftone", LookStore.Part.Fx)]
+    [InlineData("ZoneCel", LookStore.Part.Fx)]
+    [InlineData("ZoneTechnicolor", LookStore.Part.Fx)]
     public void EveryRoutingIntTravelsWithTheTabItBelongsTo(string name, LookStore.Part want)
     {
         Assert.Equal(want, LookStore.PartOf(name));

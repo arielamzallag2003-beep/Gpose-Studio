@@ -21,7 +21,8 @@ public sealed class LiveOverlay : IDisposable
     private IDalamudTextureWrap? _capture;
     private IDalamudTextureWrap? _incoming;
     private bool _capturing;
-    private long _nextCaptureTick;
+    private bool _needCapture = true;
+    private bool _depthSnapWanted = true;
 
     private long _captureStartedAt;
     private const long CaptureStuckMs = 1500;
@@ -30,7 +31,6 @@ public sealed class LiveOverlay : IDisposable
     private int _framesSinceRender;
     private const int RevalidateEveryFrames = 30;
     private bool _disposed;
-    private readonly System.Diagnostics.Stopwatch _animClock = System.Diagnostics.Stopwatch.StartNew();
     private readonly nint[] _lastMemeSrvs = new nint[8];
     private readonly IDalamudTextureWrap?[] _memeWraps = new IDalamudTextureWrap?[8];
     private bool _loggedDepth;
@@ -52,9 +52,16 @@ public sealed class LiveOverlay : IDisposable
     private string _exportDir = "";
     private Action<string>? _exportDone;
 
-    private const long CaptureIntervalMs = 100;
+    private bool _enabled;
+    public bool Enabled
+    {
+        get => _enabled;
+        set { if (value && !_enabled) { _needCapture = true; _depthSnapWanted = true; } _enabled = value; }
+    }
 
-    public bool Enabled { get; set; }
+    public void RefreshPlate() { _needCapture = true; _depthSnapWanted = true; }
+
+    public (float Lo, float Hi) MeasuredDepthRange => _gpu?.DepthRange ?? (0f, 1f);
 
     public bool DepthAvailable { get; private set; }
 
@@ -126,8 +133,8 @@ public sealed class LiveOverlay : IDisposable
             }
 
             bool captureStuck = _capturing && Environment.TickCount64 - _captureStartedAt > CaptureStuckMs;
-            if ((!_capturing || captureStuck)
-                && (Environment.TickCount64 >= _nextCaptureTick || (_exportPending && _capture is null)))
+            bool needPlate = _needCapture || (_exportPending && _capture is null);
+            if ((!_capturing || captureStuck) && needPlate)
             {
                 if (captureStuck && Environment.TickCount64 - _lastStuckLog > 5000)
                 {
@@ -162,6 +169,15 @@ public sealed class LiveOverlay : IDisposable
             bool depthTrusted = depth.Srv != 0 && _depthSettled >= DepthSettleFrames;
 
             nint depthSrv = depthTrusted ? depth.Srv : 0;
+
+            nint snap = _gpu.DepthSnapshotSrv;
+            if (depthSrv != 0 && (_depthSnapWanted || snap == 0))
+            {
+                snap = _gpu.SnapshotDepth(depthSrv, depth.ScaleX, depth.ScaleY, w, h);
+                _depthSnapWanted = snap == 0;
+            }
+            float depthSx = depth.ScaleX, depthSy = depth.ScaleY;
+            if (snap != 0) { depthSrv = snap; depthSx = 1f; depthSy = 1f; }
             if (!depthTrusted && depth.Srv != 0 && !_loggedDepthSettle)
             {
                 _loggedDepthSettle = true;
@@ -200,7 +216,7 @@ public sealed class LiveOverlay : IDisposable
                 if (mh != _lastMemeSrvs[L]) memeChanged = true;
             }
 
-            var p = BuildParams(cfg, w, h, depth.ScaleX, depth.ScaleY, depthTrusted, AnimTime(cfg));
+            var p = BuildParams(cfg, w, h, depthSx, depthSy, depthTrusted, AnimTime(cfg));
 
             if (_exportPending)
                 ExportFrame(cfg, p, srcPtr, depthSrv, w, h, depth.ScaleX, depth.ScaleY, depthTrusted, memeSrvs);
@@ -281,6 +297,10 @@ public sealed class LiveOverlay : IDisposable
             DofStrength = cfg.DofStrength,
             DepthUvScaleX = depthScaleX,
             DepthUvScaleY = depthScaleY,
+            DepthLo = cfg.DepthAutoRange ? MeasuredDepthRange.Lo : 0f,
+            DepthRangeInv = cfg.DepthAutoRange
+                ? 1f / Math.Max(1e-4f, MeasuredDepthRange.Hi - MeasuredDepthRange.Lo)
+                : 1f,
             TexelX = 1f / w,
             TexelY = 1f / h,
             HasDepth = depthTrusted ? 1 : 0,
@@ -364,6 +384,26 @@ public sealed class LiveOverlay : IDisposable
             EdgeErode = cfg.EdgeErode, EdgeDespill = cfg.EdgeDespill, EdgeWrap = cfg.EdgeWrap, EdgeWrapWidth = cfg.EdgeWrapWidth,
             FilmRolloff = cfg.FilmRolloff, FilmToe = cfg.FilmToe, FilmSat = cfg.FilmSat,
             LensVig = cfg.LensVig, LensCornerSoft = cfg.LensCornerSoft, ChromaRadial = cfg.ChromaRadial,
+            DitherAmt = cfg.Dither, Perceptual = cfg.PerceptualColor ? 1f : 0f,
+            InkAmount = cfg.InkAmount, InkRadius = cfg.InkRadius, InkTau = cfg.InkTau,
+            InkSoft = cfg.InkSoft, InkThresh = cfg.InkThresh, InkGate = cfg.InkGate,
+            InkCoherence = cfg.InkCoherence, InkPaper = cfg.InkPaper,
+            InkR = cfg.InkR, InkG = cfg.InkG, InkB = cfg.InkB, ZoneInk = cfg.ZoneInk,
+            HalftoneAmt = cfg.HalftoneAmt, HalftonePitch = cfg.HalftonePitch,
+            HalftoneAngle = cfg.HalftoneAngle, HalftoneSoft = cfg.HalftoneSoft,
+            HalftoneMode = cfg.HalftoneMode, ZoneHalftone = cfg.ZoneHalftone,
+            KuwaharaFlow = cfg.KuwaharaFlow,
+            HtInkR = cfg.HtInkR, HtInkG = cfg.HtInkG, HtInkB = cfg.HtInkB,
+            HtPaperR = cfg.HtPaperR, HtPaperG = cfg.HtPaperG, HtPaperB = cfg.HtPaperB,
+            CelAmount = cfg.CelAmount, CelSteps = cfg.CelSteps, CelSoft = cfg.CelSoft,
+            CelChroma = cfg.CelChroma, CelTint = cfg.CelTint,
+            CelTintR = cfg.CelTintR, CelTintG = cfg.CelTintG, CelTintB = cfg.CelTintB,
+            ZoneCel = cfg.ZoneCel,
+            TechniAmount = cfg.TechniAmount, TechniPower = cfg.TechniPower,
+            TechniNegR = cfg.TechniNegR, TechniNegG = cfg.TechniNegG, TechniNegB = cfg.TechniNegB,
+            Techni2Amount = cfg.Techni2Amount, Techni2Color = cfg.Techni2Color,
+            Techni2Bright = cfg.Techni2Bright, Techni2Sat = cfg.Techni2Sat,
+            ZoneTechnicolor = cfg.ZoneTechnicolor,
             BackdropLightAmt = cfg.BackdropLightAmt, BackdropLightX = cfg.BackdropLightX,
             BackdropLightY = cfg.BackdropLightY, BackdropLightSize = cfg.BackdropLightSize,
             ZoneNear = cfg.ZoneNear, ZoneNearSoft = cfg.ZoneNearSoft, ZoneWet = cfg.ZoneWet, ZoneBeauty = cfg.ZoneBeauty,
@@ -442,7 +482,7 @@ public sealed class LiveOverlay : IDisposable
             BgGradType = cfg.BgGradType, BgPatMode = cfg.BgPatMode, BgPatStrength = cfg.BgPatStrength, BgPatAngle = cfg.BgPatAngle,
             UnivBase = cfg.UnivBase, UnivNoise = cfg.UnivNoise, UnivPattern = cfg.UnivPattern, UnivBlend = cfg.UnivBlend,
             UnivNoiseAmt = cfg.UnivNoiseAmt, UnivNoiseScale = cfg.UnivNoiseScale, UnivWarp = cfg.UnivWarp, UnivDetail = cfg.UnivDetail,
-            AnimSpeed = cfg.AnimSpeed,
+            AnimSpeed = 1f,
             HudIntensity = cfg.HudIntensity, HudR = cfg.HudR, HudG = cfg.HudG, HudB = cfg.HudB,
             HudReticle = cfg.HudReticle, HudRadar = cfg.HudRadar, HudScanline = cfg.HudScanline, HudHex = cfg.HudHex,
             HudChroma = cfg.HudChroma, HudFlicker = cfg.HudFlicker, HudScale = cfg.HudScale, HudFrame = cfg.HudFrame,
@@ -1007,12 +1047,13 @@ public sealed class LiveOverlay : IDisposable
         var outp = new List<TextMarker>();
         if (cfg.Texts == null) return outp;
         foreach (var t in cfg.Texts)
-            if (t != null && !string.IsNullOrEmpty(t.Text)) outp.Add(t.Clone());
+            if (t != null && t.HasContent()) outp.Add(t.Clone());
         return outp;
     }
 
     private static string TextKey(TextMarker t, float frameH)
-        => t.PixelKey(TextRender.PixelSize(t, frameH));
+        => t.PixelKey(TextRender.PixelSize(t, frameH))
+           + (t.BoxSkin == 1 && !string.IsNullOrEmpty(t.Box) ? "|pack" + TalkBox.PackGeneration : "");
 
     private readonly Dictionary<int, (string Key, IDalamudTextureWrap Tex, int W, int H, int OffX, int OffY)> _textCache = new();
 
@@ -1038,7 +1079,7 @@ public sealed class LiveOverlay : IDisposable
         for (int i = 0; i < cfg.Texts.Count; i++)
         {
             var t = cfg.Texts[i];
-            if (t == null || string.IsNullOrEmpty(t.Text) || t.A <= 0.002f) continue;
+            if (t == null || !t.HasContent() || t.A <= 0.002f) continue;
             live.Add(i);
 
             var key = TextKey(t, frameH);
@@ -1302,6 +1343,10 @@ public sealed class LiveOverlay : IDisposable
                          p.FilmRolloff = 0f; p.FilmToe = 0f; p.FilmSat = 0f; p.LensVig = 0f; p.LensCornerSoft = 0f; }
         if (!c.EnWarp) { p.FisheyeAmt = 0f; p.FisheyeZoom = 1f; p.SwirlAmt = 0f; p.MosaicSize = 0f; p.KaleidoSegs = 0f; p.WaveAmt = 0f; p.GlitchAmt = 0f; p.FlowAmt = 0f; }
         if (!c.EnStylize) { p.EdgeAura = 0f; p.Iridescent = 0f; p.CausticsAmt = 0f; p.KuwaharaAmt = 0f; }
+        if (!c.EnInk) p.InkAmount = 0f;
+        if (!c.EnHalftone) p.HalftoneAmt = 0f;
+        if (!c.EnCel) p.CelAmount = 0f;
+        if (!c.EnTechnicolor) { p.TechniAmount = 0f; p.Techni2Amount = 0f; }
         if (!c.EnFog) p.FogStrength = 0f;
         if (!c.EnSubjectIso) p.BgPushStrength = 0f;
         if (!c.EnRim) { p.RimStrength = 0f; p.SubjectPop = 0f; }
@@ -1328,30 +1373,7 @@ public sealed class LiveOverlay : IDisposable
         p.ParticleAmount = 0f; p.BokehAmount = 0f;
     }
 
-    private float _frozenAt;
-    private bool _wasFrozen;
-
-    private float AnimTime(PluginConfig cfg)
-    {
-        if (!Animates(cfg)) { _wasFrozen = false; return 0f; }
-
-        float now = (float)_animClock.Elapsed.TotalSeconds;
-        if (cfg.FreezeAnimation)
-        {
-            if (!_wasFrozen) { _frozenAt = now; _wasFrozen = true; }
-            return _frozenAt;
-        }
-        if (_wasFrozen) { _animOffset += now - _frozenAt; _wasFrozen = false; }
-        return now - _animOffset;
-    }
-
-    private float _animOffset;
-
-    private static bool Animates(PluginConfig cfg) =>
-           ((cfg.EnBackdrop || cfg.BgBStyle > 0 || cfg.EnForegroundOn) && cfg.AnimSpeed > 0f)
-        || (cfg.EnHud && cfg.HudIntensity > 0f && (cfg.HudRadar > 0f || cfg.HudFlicker > 0f))
-        || (cfg.EnParticles && cfg.ParticleAmount > 0f)
-        || (cfg.EnElements && cfg.AnyElementAnimated());
+    private float AnimTime(PluginConfig cfg) => cfg.Phase;
 
     private void StartCapture(uint viewportId)
     {
@@ -1378,7 +1400,8 @@ public sealed class LiveOverlay : IDisposable
             }
             finally
             {
-                _nextCaptureTick = Environment.TickCount64 + CaptureIntervalMs;
+                _needCapture = false;
+                _depthSnapWanted = true;
                 _capturing = false;
             }
         });
@@ -1483,13 +1506,10 @@ public sealed class LiveOverlay : IDisposable
     private readonly GpuRenderer.Params[] _regionParams = new GpuRenderer.Params[PieceSlots];
     private readonly bool[] _regionHave = new bool[PieceSlots];
     private readonly nint[] _regionOut = new nint[PieceSlots];
-    private readonly bool[] _regionAnim = new bool[PieceSlots];
     private readonly float[] _regionMix = new float[PieceSlots];
     private readonly int[] _regionOutside = new int[PieceSlots];
     private readonly string?[]?[] _mergeFrom = new string?[PieceSlots][];
     private readonly string?[] _mergeOut = new string?[PieceSlots];
-    private float _regionFrozenAt;
-    private bool _regionWasFrozen;
 
     private static int PieceKey(int insideBits) => (insideBits >> 3) & 255;
 
@@ -1533,14 +1553,13 @@ public sealed class LiveOverlay : IDisposable
                 used[k] = true;
                 string ov = PieceOverrides(cfg, piece, k);
                 float mix = PieceMix(cfg, piece);
-                if (!_regionHave[k] || inputsMoved || _regionAnim[k] || !ReferenceEquals(ov, _regionFrom[k])
+                if (!_regionHave[k] || inputsMoved || !ReferenceEquals(ov, _regionFrom[k])
                     || mix != _regionMix[k] || piece.Outside != _regionOutside[k] || !ParamsEqual(in baseP, in _regionBase[k]))
                 {
                     var rc = _regionCfg[k] ??= new PluginConfig();
                     MaskRegions.BuildVariant(cfg, ov, rc);
                     _regionFrom[k] = ov;
                     _regionBase[k] = baseP;
-                    _regionAnim[k] = Animates(rc);
                     _regionMix[k] = mix;
                     _regionOutside[k] = piece.Outside;
                     var rp = RegionParams(rc, piece.Inside, piece.Outside, mix, in baseP, w, h, depthScaleX, depthScaleY, depthTrusted);
@@ -1564,19 +1583,7 @@ public sealed class LiveOverlay : IDisposable
     private GpuRenderer.Params RegionParams(PluginConfig rc, int inside, int outside, float mix, in GpuRenderer.Params baseP,
                                             int w, int h, float depthScaleX, float depthScaleY, bool depthTrusted)
     {
-        float t;
-        if (baseP.Time != 0f) t = baseP.Time;
-        else if (!Animates(rc)) t = 0f;
-        else
-        {
-            float now = (float)_animClock.Elapsed.TotalSeconds - _animOffset;
-            if (rc.FreezeAnimation)
-            {
-                if (!_regionWasFrozen) { _regionFrozenAt = now; _regionWasFrozen = true; }
-                t = _regionFrozenAt;
-            }
-            else { _regionWasFrozen = false; t = now; }
-        }
+        float t = rc.Phase;
         var rp = BuildParams(rc, w, h, depthScaleX, depthScaleY, depthTrusted, t);
         rp.RegionMask = inside;
         rp.RegionExclude = outside;
@@ -1659,7 +1666,6 @@ public sealed class LiveOverlay : IDisposable
         _regionHave[k] = false;
         _regionOut[k] = 0;
         _regionFrom[k] = null;
-        _regionAnim[k] = false;
         _regionOutside[k] = 0;
         _mergeFrom[k] = null;
         _mergeOut[k] = null;

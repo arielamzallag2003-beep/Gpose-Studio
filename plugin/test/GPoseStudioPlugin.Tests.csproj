@@ -29,6 +29,9 @@
     <Compile Include="..\src\MaskRegions.cs" />
     <Compile Include="..\src\MaskGeometry.cs" />
     <Compile Include="..\src\MaskTemplates.cs" />
+    <Compile Include="..\src\FdtFont.cs" />
+    <Compile Include="..\src\PsdLayers.cs" />
+    <Compile Include="..\src\TextboxPack.cs" />
     <Compile Include="TestServices.cs" />
     <Compile Include="PngTests.cs" />
     <Compile Include="PngEmbedTests.cs" />
@@ -56,5 +59,6 @@
     <Compile Include="MaskOptionTests.cs" />
     <Compile Include="MaskPreviewTool.cs" />
     <Compile Include="MaskTemplateTests.cs" />
+    <Compile Include="TextboxTests.cs" />
   </ItemGroup>
 </Project>

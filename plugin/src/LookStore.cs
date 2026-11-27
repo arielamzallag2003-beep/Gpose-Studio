@@ -17,7 +17,7 @@ public static partial class LookStore
         "ExportAspect", "ShowExportFrame", "ExportScale", "ExportFormat", "ExportJpegQuality",
         "EmbedLookInPng", "ExportTransparent", "DebugShowMatte",
         "DebugShowMask", "MaskShowWhich", "PlacingMask", "PlacingText", "LoadFromBase",
-        "FreezeAnimation",
+        "FreezeAnimation", "HoldFrame",
         "Pinned", "PinnedLooks",
     };
 

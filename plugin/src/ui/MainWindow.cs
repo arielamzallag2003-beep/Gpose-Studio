@@ -46,6 +46,7 @@ public sealed class MainWindow : Window, IDisposable
         { "Everything", "Grade", "Background", "Light", "Subject", "Camera", "FX", "Overlays" };
     private static readonly string[] UiGroundMode = { "Placed blob", "Cast from silhouette" };
     private static readonly string[] UiGobo = { "Venetian blinds", "Window frame", "Lace / web", "Foliage dapple" };
+    private static readonly string[] UiHalftoneMode = { "One ink on paper", "CMY colour print", "Line screen" };
     private static readonly string[] UiUpats = { "None", "Stripes", "Checker", "Dots", "Grid", "Rings", "Sunburst", "Hexagons", "Waves",
         "Triangles", "Diamonds", "Brick", "Fish scales", "Chevron", "Truchet weave", "Cells", "Quatrefoil", "Basket weave", "Spiral",
         "Data stream", "Circuit", "Seigaiha waves", "Girih star", "Gothic tracery", "Constellation",
@@ -248,13 +249,15 @@ public sealed class MainWindow : Window, IDisposable
         if (ImGui.Checkbox("Bypass — show the original (A/B compare)", ref bypass)) { cfg.Bypass = bypass; _dirty = true; }
 
         ImGui.SameLine();
-        var frz = cfg.FreezeAnimation;
-        if (ImGui.Checkbox("Freeze", ref frz)) { cfg.FreezeAnimation = frz; _dirty = true; }
+        if (ImGui.Button("Refresh plate")) _live.RefreshPlate();
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(
-            "Stop the clock. Everything procedural runs off one time value, so this holds\n" +
-            "the whole picture still — the snow where it is, flames mid-lick, an element\n" +
-            "mid-spin.\n\n" +
-            "A gpose is a photograph of one moment, and until now which moment was not\nsomething you got to choose. Unfreezing carries on from where it was held\nrather than jumping forward by however long you took.");
+            "Take a new picture from the game.\n\n" +
+            "The preview is a SNAPSHOT, not a live feed: it grabs one frame when you open\n" +
+            "it and then leaves it alone, so the image you are grading stops moving and\n" +
+            "costs nothing while you work. Pose with the preview closed, then open it, or\n" +
+            "press this, to see the new pose.\n\n" +
+            "Freeze and Hold frame are gone: there is no clock to stop any more, and the\n" +
+            "plate is held by default.");
 
         ImGui.SameLine();
 
@@ -338,6 +341,16 @@ public sealed class MainWindow : Window, IDisposable
             cfg.Temperature = Knob("Temperature", cfg.Temperature, -0.3f, 0.3f, Defaults.Temperature, "Cool <-> warm.");
             cfg.Tint = Knob("Tint", cfg.Tint, -0.3f, 0.3f, Defaults.Tint, "Green <-> magenta.");
             cfg.HueShift = Knob("Hue shift", cfg.HueShift, -0.25f, 0.25f, Defaults.HueShift, "Rotate every hue.");
+            bool perc = cfg.PerceptualColor;
+            if (ImGui.Checkbox("Perceptual (Oklab)##perceptual", ref perc)) { cfg.PerceptualColor = perc; _dirty = true; }
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(
+                "Runs the four knobs above in Oklab instead of RGB.\n\n" +
+                "RGB scaling drags hue toward whichever channel is largest and shifts\n" +
+                "brightness with it: desaturate by 60% and orange goes beige, a red coat\n" +
+                "goes brown. In Oklab the hue and the lightness stay put and only the\n" +
+                "colourfulness moves, and warming no longer brightens as a side effect.\n\n" +
+                "Off by default because it changes what those knobs compute — every look\n" +
+                "saved before this existed keeps the old maths. Turn it on for new ones.");
             }
         }
 
@@ -403,6 +416,26 @@ public sealed class MainWindow : Window, IDisposable
         }
         ImGui.Spacing();
         ImGui.TextDisabled("Scene zones — every effect's F / C / B buttons route against these.");
+        bool autoRange = cfg.DepthAutoRange;
+        if (ImGui.Checkbox("Fit depth to the scene", ref autoRange)) cfg.DepthAutoRange = autoRange;
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(
+            "Measure how deep this shot actually is and spread that over the whole range,\n" +
+            "instead of assuming a far plane a thousand units away.\n\n" +
+            "Indoors a room is a few units deep, so without this everything piles into the\n" +
+            "first fraction of a percent and the depth sliders below barely move anything.\n" +
+            "Turn it on and they work the same way in an inn as on an open field.\n\n" +
+            "The range is measured when the plate is taken, so Refresh plate after moving\n" +
+            "the camera a long way.\n\n" +
+            "It changes what every depth number means, so a look built without it will\n" +
+            "want its depth settings redone. That is why it is off to begin with.");
+        if (autoRange)
+        {
+            var dr = _live.MeasuredDepthRange;
+            ImGui.SameLine();
+            ImGui.TextDisabled(dr.Hi - dr.Lo >= 0.999f
+                ? "(nothing measured yet)"
+                : $"({dr.Lo:0.0000} – {dr.Hi:0.0000} of the far plane)");
+        }
         cfg.ZoneNear = Knob("Foreground split", cfg.ZoneNear, 0f, 0.3f, Defaults.ZoneNear,
             "Depth in front of which the scene counts as FOREGROUND rather than your character.\n0 = no foreground zone at all (the usual portrait case: the character IS the nearest thing),\nwhich is why an effect's F button does nothing until you raise this.\nUse it when a prop, a hand or another character sits closer to camera than the subject.", "%.3f");
         if (cfg.ZoneNear > 0f)
@@ -495,6 +528,158 @@ public sealed class MainWindow : Window, IDisposable
             ImGui.Spacing();
             cfg.KuwaharaAmt = Knob("Oil paint (Kuwahara)", cfg.KuwaharaAmt, 0f, 1f, Defaults.KuwaharaAmt, "Painterly oil-paint look. Heavy — use sparingly.");
             cfg.KuwaharaRadius = Knob("Brush size", cfg.KuwaharaRadius, 1f, 5f, Defaults.KuwaharaRadius, null, "%.0f");
+            cfg.KuwaharaFlow = Knob("Brush follows form", cfg.KuwaharaFlow, 0f, 1f, Defaults.KuwaharaFlow,
+                "Turns the brush to run ALONG the picture\u2019s own direction instead of straight\n" +
+                "up and down.\n\n" +
+                "At 0 this is the plain filter, which smears across hair and cloth and comes\n" +
+                "out looking like plastic. Raise it and the strokes follow the form, which is\n" +
+                "what makes it read as paint. Costs nothing extra \u2014 the same samples, taken\n" +
+                "somewhere better.");
+        }
+
+        using (var grp = GroupEn("Ink / line work", cfg.InkAmount > 0f, cfg.EnInk, v => cfg.EnInk = v,
+                                 zoneGet: () => cfg.ZoneInk, zoneSet: v => cfg.ZoneInk = v))
+        if (grp.Show)
+        {
+            ImGui.TextDisabled("Lines pulled out of the picture, not faked with contrast.");
+            cfg.InkAmount = Knob("Ink", cfg.InkAmount, 0f, 1f, Defaults.InkAmount,
+                "Master strength. 0 skips the whole thing, including its two pre-passes.\n\n" +
+                "Clarity and Sharpen were what the comic and print looks used for ink before\n" +
+                "this existed. They do not draw lines — they raise the contrast of everything,\n" +
+                "which is why those looks came out crunchy rather than drawn.");
+            if (cfg.InkAmount > 0f)
+            {
+                cfg.InkRadius = Knob("  Stroke scale", cfg.InkRadius, 0.4f, 4f, Defaults.InkRadius,
+                    "Blur radius in pixels. Small catches fine detail, large keeps only big forms.");
+                cfg.InkGate = Knob("  Shape vs texture", cfg.InkGate, 0f, 0.04f, Defaults.InkGate,
+                    "How strong an edge must be before it earns a stroke.\n\n" +
+                    "Stone, wood grain and cloth weave are edges too, and inking them covers the\n" +
+                    "picture in speckle. Raise this until only silhouettes, folds and features draw.",
+                    "%.3f");
+                cfg.InkCoherence = Knob("  Stroke continuity", cfg.InkCoherence, 0f, 1f, Defaults.InkCoherence,
+                    "Smears the ink ALONG each edge, so dashes join into lines and lone specks\n" +
+                    "disappear. This is what makes it read as drawn rather than edge-detected.");
+                cfg.InkSoft = Knob("  Edge hardness", cfg.InkSoft, 20f, 400f, Defaults.InkSoft,
+                    "Low is a soft pencil, high is a hard pen.", "%.0f");
+                cfg.InkThresh = Knob("  Threshold", cfg.InkThresh, -0.05f, 0.05f, Defaults.InkThresh,
+                    "Where ink starts. Lower draws more.", "%.3f");
+                cfg.InkTau = Knob("  Selectivity", cfg.InkTau, 0.90f, 1.0f, Defaults.InkTau,
+                    "How much of the wider blur is subtracted. Near 1 keeps only true edges;\n" +
+                    "lower lets broad tonal shifts darken too, which reads as shading.", "%.3f");
+                cfg.InkPaper = Knob("  Paper", cfg.InkPaper, 0f, 1f, Defaults.InkPaper,
+                    "Bleaches the picture toward white before the ink lands, so the result reads\n" +
+                    "as a drawing on paper rather than lines over a photograph.");
+                var ic = ColorPick("  Ink color", new Vector3(cfg.InkR, cfg.InkG, cfg.InkB),
+                                   new Vector3(Defaults.InkR, Defaults.InkG, Defaults.InkB));
+                cfg.InkR = ic.X; cfg.InkG = ic.Y; cfg.InkB = ic.Z;
+            }
+        }
+
+        using (var grp = GroupEn("Cel shading", cfg.CelAmount > 0f, cfg.EnCel, v => cfg.EnCel = v,
+                                 zoneGet: () => cfg.ZoneCel, zoneSet: v => cfg.ZoneCel = v))
+        if (grp.Show)
+        {
+            ImGui.TextDisabled("Flat tone bands, the way a painted cel has three or four values.");
+            cfg.CelAmount = Knob("Cel", cfg.CelAmount, 0f, 1f, Defaults.CelAmount,
+                "How far toward flat tone.\n\n" +
+                "This is the one thing that separates a drawing from a graded photograph:\n" +
+                "a cel has a handful of values and nothing between them, so light stops at\n" +
+                "an edge instead of falling off across a cheek. Tints, rims and outlines\n" +
+                "all leave the photograph\u2019s own shading underneath.");
+            if (cfg.CelAmount > 0f)
+            {
+                cfg.CelSteps = Knob("  Bands", cfg.CelSteps, 2f, 8f, Defaults.CelSteps,
+                    "How many values the picture is reduced to. Three to five is where cel\n" +
+                    "shading lives; past six it stops reading as drawn.", "%.0f");
+                cfg.CelSoft = Knob("  Step softness", cfg.CelSoft, 0f, 1f, Defaults.CelSoft,
+                    "0 is a hard edge between bands, like ink on acetate. A little softness\n" +
+                    "survives resizing and compression without turning back into a gradient.");
+                cfg.CelChroma = Knob("  Colour lift", cfg.CelChroma, 0f, 0.6f, Defaults.CelChroma,
+                    "Flat colour is saturated colour \u2014 a cel\u2019s fill is a swatch, not an\n" +
+                    "average. Raises chroma as the gradient goes away.");
+                cfg.CelTint = Knob("  Shadow tint", cfg.CelTint, 0f, 1f, Defaults.CelTint,
+                    "Painted shadow has a colour of its own rather than being a darker copy\n" +
+                    "of the fill. Cool violet by default.");
+                var ct = ColorPick("  Shadow color", new Vector3(cfg.CelTintR, cfg.CelTintG, cfg.CelTintB),
+                                   new Vector3(Defaults.CelTintR, Defaults.CelTintG, Defaults.CelTintB));
+                cfg.CelTintR = ct.X; cfg.CelTintG = ct.Y; cfg.CelTintB = ct.Z;
+            }
+        }
+
+        using (var grp = GroupEn("Technicolor", cfg.TechniAmount > 0f || cfg.Techni2Amount > 0f,
+                                 cfg.EnTechnicolor, v => cfg.EnTechnicolor = v,
+                                 zoneGet: () => cfg.ZoneTechnicolor, zoneSet: v => cfg.ZoneTechnicolor = v))
+        if (grp.Show)
+        {
+            ImGui.TextDisabled("Three-strip dye transfer: the 1930s process, reds toward pink.");
+            cfg.TechniAmount = Knob("Technicolor", cfg.TechniAmount, 0f, 1f, Defaults.TechniAmount,
+                "The classic one. Three dye negatives are built from pairs of channels and\n" +
+                "multiplied together, which is what stacked dye layers physically do — and\n" +
+                "it is why reds come back as pinks rather than simply getting warmer.\n\n" +
+                "Because it is a PRODUCT, its slope is steep: it magnifies whatever small\n" +
+                "variation you hand it. On a clean capture that is the look. On a frame that\n" +
+                "already has faint banding in a smooth sky, it will find it and enlarge it.");
+            if (cfg.TechniAmount > 0f)
+            {
+                cfg.TechniPower = Knob("  Dye power", cfg.TechniPower, 0.5f, 8f, Defaults.TechniPower,
+                    "Divides the negatives before they are filtered, so HIGHER is subtler.\n" +
+                    "4 is the SweetFX default and a sensible place to stay.", "%.2f");
+                var neg = ColorPick("  Negative density",
+                                    new Vector3(cfg.TechniNegR, cfg.TechniNegG, cfg.TechniNegB),
+                                    new Vector3(Defaults.TechniNegR, Defaults.TechniNegG, Defaults.TechniNegB));
+                cfg.TechniNegR = neg.X; cfg.TechniNegG = neg.Y; cfg.TechniNegB = neg.Z;
+            }
+            ImGui.Spacing();
+            cfg.Techni2Amount = Knob("Technicolor II", cfg.Techni2Amount, 0f, 1f, Defaults.Techni2Amount,
+                "A different simulation of the same process. Instead of filtering, it\n" +
+                "subtracts cross-channel products, which deepens colour rather than tinting\n" +
+                "it. Runs BEFORE the one above, and the two stack hard — start with one.");
+            if (cfg.Techni2Amount > 0f)
+            {
+                cfg.Techni2Color = Knob("  Dye intensity", cfg.Techni2Color, 0f, 1f, Defaults.Techni2Color,
+                    "Higher is darker and more intense.");
+                cfg.Techni2Bright = Knob("  Brightness", cfg.Techni2Bright, 0.5f, 1.5f, Defaults.Techni2Bright,
+                    "It darkens by default; this buys some back.");
+                cfg.Techni2Sat = Knob("  Saturation", cfg.Techni2Sat, 0f, 1.5f, Defaults.Techni2Sat,
+                    "This pass overshoots colour, so it ships with its own way back.\n" +
+                    "1 leaves it alone, below 1 pulls toward grey.");
+            }
+        }
+
+        using (var grp = GroupEn("Halftone / screentone", cfg.HalftoneAmt > 0f, cfg.EnHalftone,
+                                 v => cfg.EnHalftone = v,
+                                 zoneGet: () => cfg.ZoneHalftone, zoneSet: v => cfg.ZoneHalftone = v))
+        if (grp.Show)
+        {
+            ImGui.TextDisabled("A printed screen: dots on a rotated lattice, sized by tone.");
+            Combo("Screen", "##htmode", UiHalftoneMode, cfg.HalftoneMode, v => cfg.HalftoneMode = v);
+            cfg.HalftoneAmt = Knob("Amount", cfg.HalftoneAmt, 0f, 1f, Defaults.HalftoneAmt,
+                "How far toward the printed version. Part way keeps the photograph underneath,\n" +
+                "which is what a tinted comic page looks like.");
+            if (cfg.HalftoneAmt > 0f)
+            {
+                cfg.HalftonePitch = Knob("  Pitch", cfg.HalftonePitch, 2f, 16f, Defaults.HalftonePitch,
+                    "Dot spacing in pixels. Small is a fine magazine screen, large is newsprint\n" +
+                    "or a photocopy. Remember it is in PIXELS, so a 2x export halves it visually.",
+                    "%.1f");
+                if (cfg.HalftoneMode != 1)
+                    cfg.HalftoneAngle = Knob("  Angle", cfg.HalftoneAngle, 0f, 90f, Defaults.HalftoneAngle,
+                        "Screen angle in degrees.\n\n" +
+                        "Keep it off 0 and 90: there the dots line up with the pixel grid and the\n" +
+                        "screen reads as a wire mesh over the picture. Printers use 15 to 45.\n" +
+                        "CMY sets its own three angles and ignores this.", "%.0f");
+                cfg.HalftoneSoft = Knob("  Dot edge", cfg.HalftoneSoft, 0.05f, 1f, Defaults.HalftoneSoft,
+                    "Hard is crisp litho, soft is toner or a bad photocopy.");
+                if (cfg.HalftoneMode != 1)
+                {
+                    var hi = ColorPick("  Ink", new Vector3(cfg.HtInkR, cfg.HtInkG, cfg.HtInkB),
+                                       new Vector3(Defaults.HtInkR, Defaults.HtInkG, Defaults.HtInkB));
+                    cfg.HtInkR = hi.X; cfg.HtInkG = hi.Y; cfg.HtInkB = hi.Z;
+                    var hp = ColorPick("  Paper", new Vector3(cfg.HtPaperR, cfg.HtPaperG, cfg.HtPaperB),
+                                       new Vector3(Defaults.HtPaperR, Defaults.HtPaperG, Defaults.HtPaperB));
+                    cfg.HtPaperR = hp.X; cfg.HtPaperG = hp.Y; cfg.HtPaperB = hp.Z;
+                }
+            }
         }
 
         using (var grp = GroupEn("Analog / CRT horror", cfg.VhsStatic > 0f || cfg.VhsScan > 0f || cfg.VhsDropout > 0f || cfg.VhsRoll > 0f || cfg.VhsDesat > 0f || cfg.VhsVignette > 0f, cfg.EnVhs, v => cfg.EnVhs = v, zoneGet: () => cfg.ZoneVhs, zoneSet: v => cfg.ZoneVhs = v))
@@ -940,6 +1125,11 @@ public sealed class MainWindow : Window, IDisposable
             cfg.ChromaClean = Knob("Chromatic cleanup", cfg.ChromaClean, 0f, 1f, Defaults.ChromaClean, "Reduce color fringing/noise (keeps luma sharp).");
             cfg.Prism = Knob("Prism dispersion", cfg.Prism, 0f, 1f, Defaults.Prism, "Rainbow lens dispersion (stronger than CA).");
             cfg.Grain = Knob("Film grain", cfg.Grain, 0f, 1f, Defaults.Grain, "Adds static film grain.");
+            cfg.Dither = Knob("Dither", cfg.Dither, 0f, 2f, Defaults.Dither,
+                "Hides 8-bit banding in smooth gradients — skies, backdrops, soft light pools.\n" +
+                "Measured in least significant bits: 1 is the correct amount, 0 is off.\n\n" +
+                "This is a correctness fix rather than an effect, which is why it defaults to on.\n" +
+                "If a look wants visible noise, that is Film grain, not this.");
             cfg.Letterbox = Knob("Letterbox", cfg.Letterbox, 0f, 1f, Defaults.Letterbox, "Cinematic black bars.");
             ImGui.Spacing();
             cfg.LeakAmt = Knob("Light leak", cfg.LeakAmt, 0f, 1f, Defaults.LeakAmt, "Directional colored light leak.");
@@ -1926,7 +2116,13 @@ public sealed class MainWindow : Window, IDisposable
                     cfg.BackdropLightY = Knob("  Light Y", cfg.BackdropLightY, 0f, 1f, Defaults.BackdropLightY, "Hotspot height. 0 = bottom of frame, 1 = top.");
                     cfg.BackdropLightSize = Knob("  Spread", cfg.BackdropLightSize, 0.1f, 1.5f, Defaults.BackdropLightSize, "How broad the pool of light on the backdrop is.");
                 }
-                cfg.AnimSpeed = Knob("Animation speed", cfg.AnimSpeed, 0f, 1f, Defaults.AnimSpeed, "Drifts motes / clouds / water / sparks over time. 0 = a static still (no cost). Turn up for video / GIF capture.");
+                cfg.Phase = Knob("Pattern phase", cfg.Phase, 0f, 60f, Defaults.Phase,
+                    "WHERE the procedural pattern sits, in seconds, as a value you pick.\n\n" +
+                    "Clouds, motes, water, sparks and spinning elements all run off one time\n" +
+                    "value. It used to be a clock that ran while the preview was open, which\n" +
+                    "meant the moment you got was whenever you happened to press save. Now it\n" +
+                    "is a number: scrub it to choose the moment, and it saves with the look, so\n" +
+                    "the same look gives the same picture every time.", "%.2f");
             }
             var b1 = ColorPick("Color 1", new Vector3(cfg.BgTopR, cfg.BgTopG, cfg.BgTopB), new Vector3(Defaults.BgTopR, Defaults.BgTopG, Defaults.BgTopB));
             cfg.BgTopR = b1.X; cfg.BgTopG = b1.Y; cfg.BgTopB = b1.Z;
@@ -2301,6 +2497,29 @@ public sealed class MainWindow : Window, IDisposable
 
         bool front = cfg.Elem[b + 13] > 0.5f;
         if (ImGui.Checkbox("In front of subject##e", ref front)) { cfg.Elem[b + 13] = front ? 1f : 0f; _dirty = true; }
+        cfg.Elem[b + PluginConfig.ElemDepth] = Knob("Stands at depth",
+            cfg.Elem[b + PluginConfig.ElemDepth], 0f, 1f, 0f,
+            "Where this layer STANDS in the scene, as a distance from the camera.\n\n" +
+            "0 is off, and is how every layer has always behaved: flat, in front of\n" +
+            "whatever it is drawn over, belonging to no particular distance.\n\n" +
+            "Above 0 it takes a place in the world. Anything in the shot nearer than\n" +
+            "this hides it, so your character can stand in front of it. And where it\n" +
+            "does draw it hands its own distance on, so fog, depth of field, the F/C/B\n" +
+            "zone buttons and every depth mask treat it as a thing standing there\n" +
+            "rather than as paint on the lens.\n\n" +
+            "Needs depth, and indoors it needs Fit depth on to mean anything.", "%.3f");
+        bool inScene = cfg.ElemFlag(_elemSlot, PluginConfig.ElemFlagInScene);
+        if (ImGui.Checkbox("Affected by effects##e", ref inScene))
+        { cfg.SetElemFlag(_elemSlot, PluginConfig.ElemFlagInScene, inScene); _dirty = true; }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(
+            "Put this layer INTO the shot instead of on top of the finished picture.\n\n" +
+            "Off, it is composited last and nothing reaches it: no grade, no bloom, no\n" +
+            "ink, no lens, no vignette. That is what you want for a caption, a HUD part\n" +
+            "or a frame, because an overlay should not be graded.\n\n" +
+            "On, it composites before the grade, so everything downstream treats it as\n" +
+            "part of the scene: graded, bloomed, inked, vignetted, grained. That is what\n" +
+            "a painted plate needs, because an ungraded plate over a graded shot always\n" +
+            "reads as pasted on.");
         if (ty == 3 || ty == 4 || ty == 5 || ty == 6)
         {
             ImGui.SameLine();
@@ -2424,6 +2643,20 @@ public sealed class MainWindow : Window, IDisposable
 
         ImGui.TextDisabled("Captions over the shot, and in the file. They are rasterised once and\nshown as that same image, so the preview is what gets saved.");
         if (ImGui.SmallButton("+ Add text")) { cfg.Texts.Add(new TextMarker()); _textSel = cfg.Texts.Count - 1; _dirty = true; }
+        ImGui.SameLine();
+        if (ImGui.SmallButton("+ Add dialogue box"))
+        {
+            cfg.Texts.Add(new TextMarker
+            {
+                Box = "normal", Speaker = "Name", Text = "What they say goes here. *Italic* and **bold** work too.",
+                X = 0.5f, Y = 0.80f, Size = TextMarker.DialogueSize100, BoxIcon = 1,
+            });
+            _textSel = cfg.Texts.Count - 1;
+            _dirty = true;
+        }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(
+            "The game's own dialogue box, with somebody's name and what they say.\n" +
+            "Drawn from the game itself: its box art, its font, its layout.");
         if (cfg.Texts.Count == 0) return;
         if (_textSel < 0 || _textSel >= cfg.Texts.Count) _textSel = 0;
 
@@ -2431,7 +2664,9 @@ public sealed class MainWindow : Window, IDisposable
         {
             if (i > 0) ImGui.SameLine(0f, 3f);
             var ti = cfg.Texts[i];
-            var raw = (ti?.Text ?? "").Replace("\n", " ").Trim();
+            var raw = (ti?.Text ?? "").Replace("\n", " ").Replace("*", "").Trim();
+            if (ti != null && !string.IsNullOrEmpty(ti.Box))
+                raw = "\u201c " + (string.IsNullOrEmpty(ti.Speaker) ? "" : ti.Speaker + ": ") + raw;
             var label = raw.Length == 0 ? "(empty)" : (raw.Length > 12 ? raw.Substring(0, 12) + "\u2026" : raw);
             bool sel = _textSel == i;
             ImGui.PushStyleColor(ImGuiCol.Button, sel ? new Vector4(0.35f, 0.5f, 0.75f, 1f)
@@ -2442,6 +2677,7 @@ public sealed class MainWindow : Window, IDisposable
         }
 
         var t = cfg.Texts[_textSel];
+        if (!string.IsNullOrEmpty(t.Box)) { DrawDialogueBox(cfg, t); DrawTextFooter(cfg, t); return; }
         string txt = t.Text ?? "";
         ImGui.TextUnformatted("Content");
         if (ImGui.InputTextMultiline("##ttext", ref txt, 512,
@@ -2570,6 +2806,11 @@ public sealed class MainWindow : Window, IDisposable
             ImGui.Unindent(10f);
         }
 
+        DrawTextFooter(cfg, t);
+    }
+
+    private void DrawTextFooter(PluginConfig cfg, TextMarker t)
+    {
         ImGui.Spacing();
         if (ImGui.SmallButton("Duplicate##t"))
         {
@@ -2587,6 +2828,148 @@ public sealed class MainWindow : Window, IDisposable
         if (cfg.ExportAspect != 0)
             ImGui.TextDisabled("Position is against the whole screen; the export is cropped to the\nchosen aspect. Tick Show export frame to see what is kept.");
         ImGui.Spacing();
+    }
+
+    private string _packStatus = "";
+    private bool _packBusy;
+    private string? _packFound;
+    private DateTime _packLooked = DateTime.MinValue;
+
+    private void DrawDialogueBox(PluginConfig cfg, TextMarker t)
+    {
+        ImGui.TextDisabled("The game's own dialogue box: its art, its font and its layout, read\nfrom the game, so it looks exactly like the one in a cutscene.");
+
+        ImGui.TextUnformatted("Skin"); ImGui.SameLine(90f);
+        int skin = Math.Clamp(t.BoxSkin, 0, 1);
+        if (ImGui.RadioButton("Game##tbskin", skin == 0)) { t.BoxSkin = 0; _dirty = true; }
+        ImGui.SameLine();
+        if (ImGui.RadioButton("Material UI##tbskin", skin == 1)) { t.BoxSkin = 1; _dirty = true; }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(
+            "The boxes from the Material UI mod, as the Custom Textboxes pack has them.\n" +
+            "Not shipped with the plugin: import your copy of the pack once and they are here.");
+        if (t.BoxSkin == 1) DrawPackImport();
+
+        var style = TalkBox.StyleFor(t.Box);
+        ImGui.TextUnformatted("Style"); ImGui.SameLine(90f); ImGui.PushItemWidth(-1f);
+        if (ImGui.BeginCombo("##tbstyle", style.Label))
+        {
+            foreach (var st in TalkBox.Styles)
+            {
+                bool hasMaterial = st.Id != "shimmer";
+                string label = st.Label + (t.BoxSkin == 1 && !hasMaterial ? "   (game art)" : "");
+                if (ImGui.Selectable(label + "##tbs" + st.Id, st.Id == style.Id)) { t.Box = st.Id; _dirty = true; }
+                if (ImGui.IsItemHovered() && st.Hint.Length > 0) ImGui.SetTooltip(st.Hint);
+            }
+            ImGui.EndCombo();
+        }
+        ImGui.PopItemWidth();
+
+        string who = t.Speaker ?? "";
+        ImGui.TextUnformatted("Name"); ImGui.SameLine(90f); ImGui.PushItemWidth(-1f);
+        if (ImGui.InputTextWithHint("##tbname", "Who is speaking (leave empty for none)", ref who, 64)) { t.Speaker = who; _dirty = true; }
+        ImGui.PopItemWidth();
+
+        string txt = t.Text ?? "";
+        ImGui.TextUnformatted("Says");
+        ImGui.SameLine();
+        ImGui.TextDisabled("*italic*  **bold**");
+        if (ImGui.InputTextMultiline("##tbtext", ref txt, 1024, new Vector2(-1f, ImGui.GetTextLineHeight() * 4.4f)))
+        { t.Text = txt; _dirty = true; }
+        int lines = TalkBox.LineCount(t.Text);
+        if (lines > TalkBox.GameLines)
+            ImGui.TextColored(new Vector4(1f, 0.62f, 0.25f, 1f),
+                $"{lines} lines. The game's box holds {TalkBox.GameLines}; the rest hangs below it.");
+        else
+            ImGui.TextDisabled("It wraps where the game wraps. Enter starts a new line.");
+
+        int icon = Math.Clamp(t.BoxIcon, 0, 2);
+        ImGui.TextUnformatted("Icon"); ImGui.SameLine(90f); ImGui.PushItemWidth(200f);
+        if (ImGui.BeginCombo("##tbicon", TalkBox.Icons[icon]))
+        {
+            for (int k = 0; k < TalkBox.Icons.Length; k++)
+                if (ImGui.Selectable(TalkBox.Icons[k], k == icon)) { t.BoxIcon = k; _dirty = true; }
+            ImGui.EndCombo();
+        }
+        ImGui.PopItemWidth();
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("The little mark in the bottom-right corner that says there is more to read.");
+
+        ImGui.Spacing();
+        bool placing = cfg.PlacingText == _textSel + 1;
+        if (placing) ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.30f, 0.62f, 0.34f, 1f));
+        if (ImGui.Button(placing ? "Placing\u2026 (Esc to finish)##tbplace" : "Place on screen##tbplace", new Vector2(220f, 0)))
+        { cfg.PlacingText = placing ? 0 : _textSel + 1; _dirty = true; }
+        if (placing) ImGui.PopStyleColor();
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(
+            "Drag the box onto the shot. While this is on, the mouse belongs to the box\nrather than to the gpose camera. Escape gives it back.");
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Where the game puts it##tbhome")) { t.X = 0.5f; t.Y = 0.80f; _dirty = true; }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Bottom centre, where a cutscene shows it.");
+
+        t.X = Knob("Position X", t.X, 0f, 1f, 0.5f, "Horizontal position of the middle of the box (0 = left, 1 = right).", "%.3f");
+        t.Y = Knob("Position Y", t.Y, 0f, 1f, 0.80f, "Vertical position of the middle of the box (0 = top, 1 = bottom).", "%.3f");
+
+        float pct = t.Size / TextMarker.DialogueSize100 * 100f;
+        float newPct = Knob("UI scale %", pct, 50f, 300f, 100f,
+            "The size of the box, as the game's UI scale on a 1080-line screen: 100 is the\n" +
+            "box at 100% UI at 1080p. It is kept as a share of the frame, so a 4K export\n" +
+            "has the same box in the same place, just sharper.", "%.0f");
+        if (Math.Abs(newPct - pct) > 0.001f) t.Size = newPct / 100f * TextMarker.DialogueSize100;
+
+        t.A = Knob("Opacity", t.A, 0f, 1f, 1f, "Opacity of the whole box.");
+        t.Yaw = Knob("Turn away", t.Yaw, -1.2f, 1.2f, 0f,
+            "Turns the box about the UP axis, like a sign angled away from you.");
+    }
+
+    private void DrawPackImport()
+    {
+        bool have = TextboxPack.Installed;
+        if ((DateTime.UtcNow - _packLooked).TotalSeconds > 5)
+        {
+            _packLooked = DateTime.UtcNow;
+            _packFound = have ? null : TextboxPack.FindDownloaded();
+        }
+        ImGui.Indent(90f);
+        if (_packBusy) ImGui.TextDisabled("Importing\u2026");
+        else if (!have)
+        {
+            ImGui.TextColored(new Vector4(1f, 0.62f, 0.25f, 1f), "Needs the Custom Textboxes pack (shown with the game's art until then).");
+            if (_packFound != null)
+            {
+                if (ImGui.Button("Import " + System.IO.Path.GetFileName(_packFound) + "##tbimp")) ImportPack(_packFound);
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Found in your Downloads folder:\n" + _packFound);
+                ImGui.SameLine();
+            }
+            if (ImGui.Button("Choose the pack\u2026##tbpick")) PickPack();
+        }
+        else
+        {
+            ImGui.TextDisabled("Material UI boxes imported.");
+            ImGui.SameLine();
+            if (ImGui.SmallButton("Import again\u2026##tbre")) PickPack();
+        }
+        if (_packStatus.Length > 0) ImGui.TextDisabled(_packStatus);
+        ImGui.Unindent(90f);
+    }
+
+    private void PickPack()
+        => _dialogs.OpenFileDialog("Choose the Custom Textboxes pack (.zip or .psd)", "Textbox pack{.zip,.psd}", (ok, path) =>
+        {
+            if (ok && !string.IsNullOrWhiteSpace(path)) ImportPack(path);
+        });
+
+    private void ImportPack(string path)
+    {
+        if (_packBusy) return;
+        _packBusy = true;
+        _packStatus = "";
+        System.Threading.Tasks.Task.Run(() =>
+        {
+            var (ok, msg) = TextboxPack.Import(path);
+            if (ok) TalkBox.ForgetPack();
+            _packStatus = msg;
+            _packBusy = false;
+            _dirty = true;
+        });
     }
 
     private bool Group(string title, bool active, bool open = false)

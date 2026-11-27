@@ -59,6 +59,10 @@ public static partial class LookStore
         ["EdgeR"] = Part.Fx, ["EdgeG"] = Part.Fx, ["EdgeB"] = Part.Fx,
         ["ZoneVhs"] = Part.Fx, ["ZoneUnderwater"] = Part.Fx, ["ZoneStylize"] = Part.Fx,
         ["ZoneBokeh"] = Part.Fx,
+        ["EnInk"] = Part.Fx, ["EnHalftone"] = Part.Fx, ["EnCel"] = Part.Fx,
+        ["EnTechnicolor"] = Part.Fx,
+        ["ZoneInk"] = Part.Fx, ["ZoneHalftone"] = Part.Fx, ["ZoneCel"] = Part.Fx,
+        ["ZoneTechnicolor"] = Part.Fx,
 
         ["EnElements"] = Part.Overlays, ["EnText"] = Part.Overlays,
         ["EnFrame"] = Part.Overlays, ["Texts"] = Part.Overlays,
@@ -89,7 +93,8 @@ public static partial class LookStore
 
         ("Vhs", Part.Fx), ("Hud", Part.Fx), ("Uw", Part.Fx), ("Particle", Part.Fx),
         ("Bokeh", Part.Fx), ("Kuwahara", Part.Fx), ("Mosaic", Part.Fx), ("Irid", Part.Fx),
-        ("Glitch", Part.Fx),
+        ("Glitch", Part.Fx), ("Ink", Part.Fx), ("Halftone", Part.Fx), ("Ht", Part.Fx),
+        ("Cel", Part.Fx), ("Techni", Part.Fx),
 
         ("Elem", Part.Overlays), ("Frame", Part.Overlays),
     };

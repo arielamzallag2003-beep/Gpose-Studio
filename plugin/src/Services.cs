@@ -14,6 +14,7 @@ internal sealed class Services
     [PluginService] internal static ITextureProvider TextureProvider { get; private set; } = null!;
     [PluginService] internal static ITextureReadbackProvider TextureReadback { get; private set; } = null!;
     [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
+    [PluginService] internal static IDataManager Data { get; private set; } = null!;
 
     internal static void Init(IDalamudPluginInterface pi) => pi.Create<Services>();
 }

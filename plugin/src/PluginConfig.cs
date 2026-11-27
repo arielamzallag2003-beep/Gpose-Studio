@@ -18,6 +18,7 @@ public sealed class PluginConfig : IPluginConfiguration
     public bool FlipVertical { get; set; } = false;
 
     public bool LivePreview { get; set; } = false;
+    public float Phase { get; set; } = 0f;
 
     public float Exposure { get; set; } = 0f;
     public float Contrast { get; set; } = 0f;
@@ -32,6 +33,46 @@ public sealed class PluginConfig : IPluginConfiguration
     public float Sharpen { get; set; } = 0f;
     public float Chroma { get; set; } = 0f;
     public float Grain { get; set; } = 0f;
+    public float Dither { get; set; } = 1f;
+    public bool EnInk { get; set; } = false;
+    public float InkAmount { get; set; } = 0.7f;
+    public float InkRadius { get; set; } = 1.2f;
+    public float InkTau { get; set; } = 1.0f;
+    public float InkSoft { get; set; } = 200f;
+    public float InkThresh { get; set; } = -0.01f;
+    public float InkGate { get; set; } = 0.014f;
+    public float InkCoherence { get; set; } = 0.5f;
+    public float InkPaper { get; set; } = 0f;
+    public float InkR { get; set; } = 0.10f;
+    public float InkG { get; set; } = 0.07f;
+    public float InkB { get; set; } = 0.06f;
+    public int ZoneInk { get; set; } = 3;
+
+    public bool EnHalftone { get; set; } = false;
+    public float HalftoneAmt { get; set; } = 0.8f;
+    public float HalftonePitch { get; set; } = 4.5f;
+    public float HalftoneAngle { get; set; } = 22f;
+    public float HalftoneSoft { get; set; } = 0.45f;
+    public int HalftoneMode { get; set; } = 0;
+    public float HtInkR { get; set; } = 0.08f;
+    public float HtInkG { get; set; } = 0.06f;
+    public float HtInkB { get; set; } = 0.06f;
+    public float HtPaperR { get; set; } = 1.00f;
+    public float HtPaperG { get; set; } = 0.98f;
+    public float HtPaperB { get; set; } = 0.95f;
+    public int ZoneHalftone { get; set; } = 7;
+
+    public bool EnCel { get; set; } = false;
+    public float CelAmount { get; set; } = 0.85f;
+    public float CelSteps { get; set; } = 4f;
+    public float CelSoft { get; set; } = 0.30f;
+    public float CelChroma { get; set; } = 0.15f;
+    public float CelTint { get; set; } = 0.35f;
+    public float CelTintR { get; set; } = 0.62f;
+    public float CelTintG { get; set; } = 0.52f;
+    public float CelTintB { get; set; } = 0.95f;
+    public int ZoneCel { get; set; } = 3;
+    public bool PerceptualColor { get; set; } = false;
     public float Letterbox { get; set; } = 0f;
 
     public float BlackPoint { get; set; } = 0f;
@@ -175,6 +216,7 @@ public sealed class PluginConfig : IPluginConfiguration
     public float DenoiseEdge { get; set; } = 0.06f;
 
     public float KuwaharaAmt { get; set; } = 0f;
+    public float KuwaharaFlow { get; set; } = 0f;
     public float KuwaharaRadius { get; set; } = 4f;
 
     public float BgFill { get; set; } = 0f;
@@ -593,6 +635,7 @@ public sealed class PluginConfig : IPluginConfiguration
     public const int ElemFitShift = 2;
     public const int ElemMaskShift = 4;
     public const int ElemMaskModeShift = 12;
+    public const int ElemFlagInScene = 16384;
     public float[] Elem { get; set; } = NewElems();
     private static float[] NewElems()
     {
@@ -1648,6 +1691,7 @@ public sealed class PluginConfig : IPluginConfiguration
     public float ParticleTumble { get; set; } = 0.65f;
     public bool ParticleSolid { get; set; } = false;
     public bool FreezeAnimation { get; set; } = false;
+    public bool HoldFrame { get; set; } = false;
     public float ParticleFall { get; set; } = 0.5f;
     public float ParticleR { get; set; } = 1f;
     public float ParticleG { get; set; } = 0.6f;
@@ -1676,16 +1720,6 @@ public sealed class PluginConfig : IPluginConfiguration
         Elem[i + 12] = fill ? 1f : 0f; Elem[i + 13] = front ? 1f : 0f; Elem[i + 14] = sides; Elem[i + 15] = 0f;
         Elem[i + 16] = glow; Elem[i + 17] = 0f; Elem[i + 18] = 0f; Elem[i + 19] = 0f;
         Elem[i + 20] = 0f; Elem[i + 21] = 0f; Elem[i + 22] = 0f; Elem[i + 23] = 0f;
-    }
-
-    public bool AnyElementAnimated()
-    {
-        for (int L = 0; L < 8; L++)
-        {
-            float ty = Elem[L * ElemStride + 0];
-            if (ty >= 0.5f && Math.Abs(Elem[L * ElemStride + 11]) > 0.001f && (Elem[L * ElemStride + 6] != 0f || (ty >= 10.5f && ty < 11.5f))) return true;
-        }
-        return false;
     }
     public float HudIntensity { get; set; } = 0f;
     public float HudR { get; set; } = 0.95f; public float HudG { get; set; } = 0.24f; public float HudB { get; set; } = 0.16f;
@@ -1719,6 +1753,20 @@ public sealed class PluginConfig : IPluginConfiguration
     public bool DebugShowMatte { get; set; } = false;
     public int ExportJpegQuality { get; set; } = 92;
     public bool ShowExportFrame { get; set; } = true;
+
+    public bool EnTechnicolor { get; set; } = false;
+    public float TechniAmount { get; set; } = 0.40f;
+    public float TechniPower { get; set; } = 4.0f;
+    public float TechniNegR { get; set; } = 0.88f;
+    public float TechniNegG { get; set; } = 0.88f;
+    public float TechniNegB { get; set; } = 0.88f;
+    public float Techni2Amount { get; set; } = 0f;
+    public float Techni2Color { get; set; } = 0.20f;
+    public float Techni2Bright { get; set; } = 1.0f;
+    public float Techni2Sat { get; set; } = 1.0f;
+    public int ZoneTechnicolor { get; set; } = 7;
+
+    public bool DepthAutoRange { get; set; } = false;
 
     public bool DebugShowDepth { get; set; } = false;
     public bool DebugShowGate { get; set; } = false;
@@ -3329,6 +3377,7 @@ public sealed class PluginConfig : IPluginConfiguration
         _followPose[slot * 4] = float.NaN;
     }
 
+    public const int ElemDepth = 19;
     public const int ElemFollow = 23;
     private readonly float[] _followPose = NewFollowPoses();
     private static float[] NewFollowPoses() { var a = new float[8 * 4]; Array.Fill(a, float.NaN); return a; }
@@ -3448,5 +3497,14 @@ public sealed class TextMarker
     }
 
     public float Yaw { get; set; }
+
+    public string Box { get; set; } = "";
+    public int BoxSkin { get; set; }
+    public string Speaker { get; set; } = "";
+    public int BoxIcon { get; set; } = 1;
+
+    public bool HasContent() => !string.IsNullOrEmpty(Text) || !string.IsNullOrEmpty(Box);
+
+    public const float DialogueSize100 = 180f / 1080f;
 }
 

@@ -116,7 +116,16 @@ internal static class TextRender
 
     public static Raster Rasterise(TextMarker t, float pxSize)
     {
-        if (t is null || string.IsNullOrEmpty(t.Text)) return default;
+        if (t is null) return default;
+        if (!string.IsNullOrEmpty(t.Box))
+        {
+            var box = TalkBox.Rasterise(t, pxSize);
+            if (box.IsEmpty || Math.Abs(t.Yaw) <= 0.002f) return box;
+            var turned = Yawed(box, t.Yaw);
+            return new Raster(turned.W, turned.H, turned.Rgba,
+                              turned.OffX + box.OffX + box.W / 2, turned.OffY + box.OffY + box.H / 2);
+        }
+        if (string.IsNullOrEmpty(t.Text)) return default;
         float em = Math.Clamp(pxSize, 4f, 4000f);
 
         FontFamily? fam = null;
@@ -379,7 +388,7 @@ internal static class TextRender
 
         foreach (var t in texts)
         {
-            if (t is null || string.IsNullOrEmpty(t.Text) || t.A <= 0.002f) continue;
+            if (t is null || !t.HasContent() || t.A <= 0.002f) continue;
             var r = Rasterise(t, PixelSize(t, frameH));
             if (r.IsEmpty) continue;
 

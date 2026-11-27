@@ -22,6 +22,7 @@ public sealed class Plugin : IDalamudPlugin
         Config = PluginConfig.Load();
         try { LookStore.SeedBuiltins(); } catch {  }
         Config.LivePreview = false;
+        TalkBox.Files = new TalkBoxGameFiles();
 
         _gate = new GposeGate();
         _live = new LiveOverlay(_gate);
@@ -64,5 +65,6 @@ public sealed class Plugin : IDalamudPlugin
         _live.Dispose();
         _gate.Dispose();
         _main.Dispose();
+        TalkBox.Reset();
     }
 }
