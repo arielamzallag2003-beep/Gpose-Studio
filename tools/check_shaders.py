@@ -8,7 +8,7 @@
 #   python tools/check_shaders.py --asm out/         # also emit disassembly
 #   python tools/check_shaders.py --asm a/ --base b/ # prove a refactor is a no-op
 #   python tools/check_shaders.py --out dir/         # build step: emit .cso only
-#   python tools/check_shaders.py --out dir/ --fast  # /Od: 66s instead of ~30 min
+#   python tools/check_shaders.py --out dir/ --fast  # /Od: about a minute, unoptimised
 #
 # --out is what the csproj calls. The PS entry takes ~90s to compile, so doing it
 # at build time instead of on the first GPose frame is the difference between a
@@ -17,17 +17,23 @@
 # The --base compare answers "did I change what the shader computes?" by diffing
 # the optimized opcode sequence and the set of constant-buffer slots read. A pure
 # refactor keeps both identical; only register allocation may move.
-import glob, hashlib, os, re, subprocess, sys
+import glob, hashlib, os, re, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "plugin", "src", "GpuRenderer.cs")
 
-# const string name -> entry points to build from it
+# const string name -> entry points to build from it. The main pixel shader is built as
+# its passes: the same entry, PS, with PASS defined, each into its own Hlsl_PS<n>.cso. The
+# optimiser's time grows much faster than the code it is handed, so four quarters compile
+# in parallel in a fraction of the time the whole did (the passes are explained in the HLSL).
+PASS_COUNT = 5
 SHADERS = {
-    "Hlsl": [("VS", "vs_5_0"), ("PS", "ps_5_0")],
+    "Hlsl": [("VS", "vs_5_0")] + [("PS%d" % k, "ps_5_0") for k in range(PASS_COUNT)]
+            + ([("PS", "ps_5_0")] if "--single" in sys.argv else []),   # the unsplit reference
     "BloomHlsl": [("BrightPS", "ps_5_0"), ("BlurPS", "ps_5_0"),
                   ("GodrayPS", "ps_5_0"), ("HaloMaskPS", "ps_5_0"),
-                  ("InkPS", "ps_5_0"), ("DepthCopyPS", "ps_5_0")],
+                  ("InkPS", "ps_5_0"), ("DepthCopyPS", "ps_5_0"),
+                  ("ShrinkPS", "ps_5_0")],
 }
 
 def find_fxc():
@@ -149,7 +155,10 @@ argv = sys.argv[1:]
 #
 #     /Od      66 s    66199 instruction slots
 #     /O0    2164 s    36087
-#     /O3    ~1560 s   35814         (what a normal build pays; read off the shipped .asm)
+#     /O3    ~1560 s   35814         (what a normal build paid; read off the shipped .asm)
+#
+# That was one shader. Grown by late 2026 it passed an hour, and it is now four passes
+# compiled side by side: /O3 for all four in about 6.5 minutes, /Od in about 20 seconds.
 #
 # /Od is not a lower optimisation level, it is no optimiser at all, and it is the only
 # setting that does not pay. The bytecode is 1.8x longer statically, but most of this
@@ -173,6 +182,19 @@ os.makedirs(work, exist_ok=True)
 # Always emit disassembly for the main PS -- the layout check reads it, and we
 # want a bad C#<->HLSL mapping to fail the build, not ship.
 want_asm = True
+
+def fxc_cmd(entry, target, path, cso_path, asm_path):
+    """PS<n> is the main shader's pass n: entry PS with PASS defined."""
+    m = re.match(r"^PS(\d)$", entry)
+    real, defs = (("PS", ["/D", "PASS=" + m.group(1)]) if m else (entry, []))
+    return [fxc, "/nologo", opt_flag, "/T", target, "/E", real] + defs + [path, "/Fo", cso_path, "/Fc", asm_path]
+
+# Stale bytecode from before the split would be embedded alongside the passes.
+for old in (() if "--single" in argv else ("Hlsl_PS.cso", "Hlsl_PS.asm")):
+    try:
+        os.remove(os.path.join(work, old))
+    except OSError:
+        pass
 
 failures, compared = 0, 0
 for const_name, entries in SHADERS.items():
@@ -198,35 +220,79 @@ for const_name, entries in SHADERS.items():
     # perturbs it, so the optimised digest keeps its old value and an existing cache is
     # not thrown away just for adding the option. Either direction still recompiles,
     # which is the part that matters.
-    keyed = hlsl if not fast else opt_flag + "|" + hlsl
-    digest = hashlib.sha256(keyed.encode("utf-8")).hexdigest()
-    stamp = os.path.join(work, const_name + ".hash")
-    try:
-        cached = open(stamp).read().strip() == digest
-    except OSError:
-        cached = False
-    const_ok = True
+    #
+    # Per entry, not per string: each pass of the main shader is keyed to its OWN
+    # preprocessed text (#line markers dropped, so lines added elsewhere do not count), and
+    # so an edit inside one pass -- or a helper fenced to it -- recompiles that pass alone,
+    # not the two that hold the background engine and take a quarter of an hour each.
+    def entry_digest(entry):
+        text = hlsl
+        m = re.match(r"^PS(\d)$", entry)
+        if const_name == "Hlsl" and entry != "VS":
+            pp = os.path.join(work, "%s_%s.pp" % (const_name, entry))
+            subprocess.run([fxc, "/nologo", "/P", pp] + (["/D", "PASS=" + m.group(1)] if m else []) + [path],
+                           capture_output=True)
+            try:
+                raw = open(pp, "rb").read().replace(b"\x00", b"").decode("utf-8", "replace")
+                text = "\n".join(l for l in raw.splitlines() if not l.lstrip().startswith("#line"))
+            except OSError:
+                pass
+        return hashlib.sha256((opt_flag + "|" + entry + "|" + text).encode("utf-8")).hexdigest()
+
+    digests = {e: entry_digest(e) for e, _ in entries}
+
+    def stamp_of(entry):
+        return os.path.join(work, "%s_%s.hash" % (const_name, entry))
+
+    def cached(entry):
+        try:
+            return open(stamp_of(entry)).read().strip() == digests[entry]
+        except OSError:
+            return False
+
+    # Every entry that needs compiling starts at once, one fxc each: fxc uses one core, and
+    # the passes are the long poles, so the build takes as long as the slowest of them.
+    jobs = {}
+    for entry, target in entries:
+        cso_path = os.path.join(work, "%s_%s.cso" % (const_name, entry))
+        asm_path = os.path.join(work, "%s_%s.asm" % (const_name, entry))
+        if cached(entry) and os.path.exists(cso_path) and os.path.exists(asm_path):
+            continue
+        try:
+            os.remove(stamp_of(entry))       # until it compiles again, it is not current
+        except OSError:
+            pass
+        # Output to a file, not a pipe: a pipe nobody is reading yet fills with warnings and
+        # stalls that compile until the ones before it in the list are done.
+        log = open(os.path.join(work, "%s_%s.log" % (const_name, entry)), "w+", encoding="utf-8", errors="replace")
+        jobs[entry] = (time.time(), subprocess.Popen(fxc_cmd(entry, target, path, cso_path, asm_path),
+                                                     stdout=log, stderr=subprocess.STDOUT, text=True), log)
+    took = {}
+    while len(took) < len(jobs):                     # each one's own time, as it finishes
+        for e, (t0, pr, _) in jobs.items():
+            if e not in took and pr.poll() is not None:
+                took[e] = time.time() - t0
+        if len(took) < len(jobs):
+            time.sleep(0.25)
 
     for entry, target in entries:
         cso_path = os.path.join(work, "%s_%s.cso" % (const_name, entry))
         asm_path = os.path.join(work, "%s_%s.asm" % (const_name, entry))
-        if cached and os.path.exists(cso_path) and os.path.exists(asm_path):
+        if entry not in jobs:
             ok = True
-            print("  [skip] %-12s %s  (HLSL unchanged)" % (entry, target))
+            print("  [skip] %-12s %s  (unchanged)" % (entry, target))
         else:
-            cmd = [fxc, "/nologo", opt_flag, "/T", target, "/E", entry, path,
-                   "/Fo", cso_path]
-            if want_asm:
-                cmd += ["/Fc", asm_path]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            t0, proc, log = jobs[entry]
+            log.seek(0)
+            out = log.read()
+            log.close()
             ok = proc.returncode == 0
             failures += 0 if ok else 1
-            print("  [%s] %-12s %s" % ("OK  " if ok else "FAIL", entry, target))
-            for line in (proc.stdout + proc.stderr).splitlines():
+            print("  [%s] %-12s %s  %ds" % ("OK  " if ok else "FAIL", entry, target, took[entry]))
+            for line in (out or "").splitlines():
                 if "error" in line.lower() or "warning" in line.lower():
                     print("         " + line.strip())
         if not ok:
-            const_ok = False
             # No bytecode left behind a shader that did not compile. The build embeds
             # whatever .cso it finds, and nothing at runtime can tell an old one from a
             # current one, so a stale file ships against HLSL and a C# struct it no longer
@@ -237,17 +303,25 @@ for const_name, entries in SHADERS.items():
                 pass
 
         # The main PS carries the full cbuffer; use it to police the C# mapping.
-        if ok and const_name == "Hlsl" and entry == "PS" and os.path.exists(asm_path):
+        if ok and const_name == "Hlsl" and entry == "PS0" and os.path.exists(asm_path):
             bad_layout = check_layout(open(asm_path).read(), src)
             failures += bad_layout
             if bad_layout:
                 # Same reasoning: a shader whose cbuffer disagrees with the C# struct reads
                 # every value from the wrong place, and is worse than no bytecode at all.
-                const_ok = False
+                ok = False
                 try:
                     os.remove(cso_path)
                 except OSError:
                     pass
+
+        # Only stamped once it compiled (and, for PS0, its layout checked), so a failed
+        # build never marks itself current.
+        if ok and entry in jobs:
+            try:
+                open(stamp_of(entry), "w").write(digests[entry])
+            except OSError:
+                pass
 
         # Compare against a previous run to prove a refactor changed nothing.
         base_asm = os.path.join(basedir, "%s_%s.asm" % (const_name, entry)) if basedir else None
@@ -261,13 +335,6 @@ for const_name, entries in SHADERS.items():
                      "SAME" if same_cb else "CHANGED"))
             if not (same_ops and same_cb):
                 failures += 1
-
-    # Only stamp after every entry succeeded, so a failed build never marks itself cached.
-    if const_ok:
-        try:
-            open(stamp, "w").write(digest)
-        except OSError:
-            pass
 
 print()
 if failures:

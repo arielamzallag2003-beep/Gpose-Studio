@@ -22,6 +22,7 @@ public sealed class Plugin : IDalamudPlugin
         Config = PluginConfig.Load();
         try { LookStore.SeedBuiltins(); } catch {  }
         Config.LivePreview = false;
+        Config.DebugShowBlur = false;
         TalkBox.Files = new TalkBoxGameFiles();
 
         _gate = new GposeGate();
@@ -63,8 +64,14 @@ public sealed class Plugin : IDalamudPlugin
         Services.PluginInterface.UiBuilder.OpenConfigUi -= OpenMain;
         _windows.RemoveAllWindows();
         _live.Dispose();
+        GpuRenderer.DisposeShared();
         _gate.Dispose();
         _main.Dispose();
         TalkBox.Reset();
+        BrushLibrary.Reset();
+        PaintUpload.Reset();
+        GradeUpload.Reset();
+        SkyUpload.Reset();
+        PatternUpload.Reset();
     }
 }

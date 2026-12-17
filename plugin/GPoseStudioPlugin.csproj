@@ -8,7 +8,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>GPoseStudioPlugin</AssemblyName>
     <RootNamespace>GPoseStudio</RootNamespace>
-    <Version>0.9.19</Version>
+    <Version>0.9.20</Version>
 
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
@@ -32,7 +32,7 @@
   </PropertyGroup>
 
   <Target Name="CompileShaders" Condition="'$(SkipShaderCompile)' != 'true'">
-    <Message Importance="high" Text="Checking HLSL (recompiles only if the shader text changed; the main PS takes ~15 min when it does)..." />
+    <Message Importance="high" Text="Checking HLSL (recompiles only if the shader text changed; the main shader's four passes take ~7 min, in parallel, when it does)..." />
 
     <Exec Command="python &quot;$(MSBuildProjectDirectory)\..\tools\check_shaders.py&quot; --out &quot;$(ShaderOutDir)&quot; $(_ShaderFast)"
           ContinueOnError="WarnAndContinue" />

@@ -32,6 +32,19 @@
     <Compile Include="..\src\FdtFont.cs" />
     <Compile Include="..\src\PsdLayers.cs" />
     <Compile Include="..\src\TextboxPack.cs" />
+    <Compile Include="..\src\LiquidPaint.cs" />
+    <Compile Include="..\src\ActionDescriptor.cs" />
+    <Compile Include="..\src\BinaryPlist.cs" />
+    <Compile Include="..\src\PngReader.cs" />
+    <Compile Include="..\src\BrushImport.cs" />
+    <Compile Include="..\src\BrushLibrary.cs" />
+    <Compile Include="..\src\Painting.cs" />
+    <Compile Include="..\src\PaintRaster.cs" />
+    <Compile Include="..\src\GradePresets.cs" />
+    <Compile Include="..\src\Patterns.cs" />
+    <Compile Include="..\src\KritaResources.cs" />
+    <Compile Include="..\src\GradeSuggest.cs" />
+    <Compile Include="..\src\GuideLines.cs" />
     <Compile Include="TestServices.cs" />
     <Compile Include="PngTests.cs" />
     <Compile Include="PngEmbedTests.cs" />
@@ -60,5 +73,11 @@
     <Compile Include="MaskPreviewTool.cs" />
     <Compile Include="MaskTemplateTests.cs" />
     <Compile Include="TextboxTests.cs" />
+    <Compile Include="LiquidPaintTests.cs" />
+    <Compile Include="BrushTests.cs" />
+    <Compile Include="GradeTests.cs" />
+    <Compile Include="KritaTests.cs" />
+    <Compile Include="GradeSuggestTests.cs" />
+    <Compile Include="GuideLinesTests.cs" />
   </ItemGroup>
 </Project>

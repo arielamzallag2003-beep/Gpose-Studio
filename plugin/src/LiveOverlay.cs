@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -101,6 +102,8 @@ public sealed class LiveOverlay : IDisposable
         DrawTexts(Plugin.Config);
         DrawMaskPlacement(Plugin.Config);
         DrawTextPlacement(Plugin.Config);
+        DrawPainting(Plugin.Config);
+        Plugin.Config.PickingLiqPoint = 0;
 
         {
             var vp = ImGui.GetMainViewport();
@@ -216,6 +219,10 @@ public sealed class LiveOverlay : IDisposable
                 if (mh != _lastMemeSrvs[L]) memeChanged = true;
             }
 
+            PaintUpload.Update(cfg, (float)w / Math.Max(h, 1));
+            GradeUpload.Update(cfg);
+            SkyUpload.Update(cfg);
+            PatternUpload.Update(cfg);
             var p = BuildParams(cfg, w, h, depthSx, depthSy, depthTrusted, AnimTime(cfg));
 
             if (_exportPending)
@@ -246,9 +253,11 @@ public sealed class LiveOverlay : IDisposable
             if (showLive)
             {
                 var vp = ImGui.GetMainViewport();
-                BlitOverGame(new ImTextureID(outSrv), vp.Pos, vp.Size, _gposeRects);
+                var layers = cfg.DebugShowBlur && p.DebugView == 0 ? new List<nint> { outSrv } : null;
+                if (layers == null) BlitOverGame(new ImTextureID(outSrv), vp.Pos, vp.Size, _gposeRects);
                 DrawRegions(cfg, in p, srcPtr, depthSrv, w, h, depth.ScaleX, depth.ScaleY, depthTrusted,
-                            memeSrvs, inputsMoved, vp.Pos, vp.Size);
+                            memeSrvs, inputsMoved, vp.Pos, vp.Size, layers);
+                if (layers != null) BlitOverGame(new ImTextureID(_gpu.BlurCheck(layers, w, h)), vp.Pos, vp.Size, _gposeRects);
             }
             else ReleaseRegions();
 
@@ -518,6 +527,13 @@ public sealed class LiveOverlay : IDisposable
             BgBUnivPatBlend = cfg.BgBUnivPatBlend, BgBUnivPatStrength = cfg.BgBUnivPatStrength,
             WetAmount = cfg.WetAmount, WetShine = cfg.WetShine, WetRough = cfg.WetRough, WetDeepen = cfg.WetDeepen, WetDroplets = cfg.WetDroplets, WetLightX = cfg.WetLightX, WetLightY = cfg.WetLightY, WetDepth = cfg.WetDepth,
             WetHighlight = cfg.WetHighlight, WetFresnel = cfg.WetFresnel, WetDropSize = cfg.WetDropSize, WetDropDensity = cfg.WetDropDensity, WetDropTrail = cfg.WetDropTrail,
+            WetShape = cfg.WetShape, WetReflect = cfg.WetReflect, WetRuns = cfg.WetRuns, WetRunLen = cfg.WetRunLen,
+            WetCover = cfg.WetCover, WetRefract = cfg.WetRefract,
+            MistAmount = cfg.MistAmount, MistThick = cfg.MistThick, MistTop = cfg.MistTop, MistFall = Math.Max(cfg.MistFall, 0.05f),
+            MistHorizon = cfg.MistHorizon, MistWisps = cfg.MistWisps, MistScale = cfg.MistScale, MistDrift = cfg.MistDrift,
+            MistR = cfg.MistR, MistG = cfg.MistG, MistB = cfg.MistB, MistGlow = cfg.MistGlow,
+            MistSoften = cfg.MistSoften, MistSunX = cfg.MistSunX, MistSunY = cfg.MistSunY, MistSun = cfg.MistSun,
+            MistStart = cfg.MistStart, MistStretch = cfg.MistStretch, ZoneMist = cfg.ZoneMist,
             EnForeground = cfg.EnForegroundOn ? 1 : 0, FgPlaceMode = cfg.FgPlaceMode, FgPlaceSoft = cfg.FgPlaceSoft, FgPlaceSize = cfg.FgPlaceSize,
             FgPlaceAngle = cfg.FgPlaceAngle, FgOpacity = cfg.FgOpacity, FgBlendMode = cfg.FgBlendMode, FgDepthGate = cfg.FgDepthGate,
             FgSeamMode = cfg.FgSeamMode, FgSeamAngle = cfg.FgSeamAngle, FgSeamOffset = cfg.FgSeamOffset, FgSeamCx = cfg.FgSeamCx,
@@ -570,6 +586,100 @@ public sealed class LiveOverlay : IDisposable
             unsafe { for (int k = 0; k < 8 * PluginConfig.ElemStride; k++) p.Elem[k] = cfg.Elem[k]; }
         if (cfg.EnForegroundOn && cfg.FgField != null)
             unsafe { int n = Math.Min(224, cfg.FgField.Length); for (int k = 0; k < n; k++) p.FgField[k] = cfg.FgField[k]; }
+        unsafe
+        {
+            for (int n = 0; n < 2; n++)
+            {
+                bool on = n == 0 ? cfg.EnLiq1 : cfg.EnLiq2;
+                on = false;
+                if (!on) continue;
+                float[] v = n == 0
+                    ? new[] { cfg.Liq1Amount, cfg.Liq1R, cfg.Liq1G, cfg.Liq1B,
+                              cfg.Liq1Coat, cfg.Liq1Splatter, cfg.Liq1Drips, cfg.Liq1OnLens ? 1f : 0f,
+                              cfg.Liq1Opacity, cfg.Liq1Gloss, cfg.Liq1Dry, cfg.Liq1Glow,
+                              cfg.Liq1Size, cfg.Liq1Seed, cfg.Liq1RunLength, cfg.Liq1Spread,
+                              cfg.Liq1FocusX, cfg.Liq1FocusY, cfg.ZoneLiq1, LiquidPaint.OnCharacter(cfg.ZoneLiq1, cfg.Liq1OnLens, cfg.Liq1AtPoint) ? cfg.Liq1Around : cfg.Liq1Depth,
+                              cfg.Liq1Spray, cfg.Liq1Paint.Length > 0 ? 1f : 0f, Painting.Revision(cfg.Liq1Paint, cfg.Liq1Tips), cfg.Liq1Thickness,
+                              cfg.Liq1Stick, cfg.Liq1PaintDrips, cfg.Liq1PaintRun,
+                              (cfg.Liq1AtPoint ? 1f : 0f) + (cfg.Liq1ShowWhere ? 2f : 0f) + (LiquidPaint.OnCharacter(cfg.ZoneLiq1, cfg.Liq1OnLens, cfg.Liq1AtPoint) ? 4f : 0f) + (cfg.Liq1Picked ? 8f : 0f) }
+                    : new[] { cfg.Liq2Amount, cfg.Liq2R, cfg.Liq2G, cfg.Liq2B,
+                              cfg.Liq2Coat, cfg.Liq2Splatter, cfg.Liq2Drips, cfg.Liq2OnLens ? 1f : 0f,
+                              cfg.Liq2Opacity, cfg.Liq2Gloss, cfg.Liq2Dry, cfg.Liq2Glow,
+                              cfg.Liq2Size, cfg.Liq2Seed, cfg.Liq2RunLength, cfg.Liq2Spread,
+                              cfg.Liq2FocusX, cfg.Liq2FocusY, cfg.ZoneLiq2, LiquidPaint.OnCharacter(cfg.ZoneLiq2, cfg.Liq2OnLens, cfg.Liq2AtPoint) ? cfg.Liq2Around : cfg.Liq2Depth,
+                              cfg.Liq2Spray, cfg.Liq2Paint.Length > 0 ? 1f : 0f, Painting.Revision(cfg.Liq2Paint, cfg.Liq2Tips), cfg.Liq2Thickness,
+                              cfg.Liq2Stick, cfg.Liq2PaintDrips, cfg.Liq2PaintRun,
+                              (cfg.Liq2AtPoint ? 1f : 0f) + (cfg.Liq2ShowWhere ? 2f : 0f) + (LiquidPaint.OnCharacter(cfg.ZoneLiq2, cfg.Liq2OnLens, cfg.Liq2AtPoint) ? 4f : 0f) + (cfg.Liq2Picked ? 8f : 0f) };
+                for (int k = 0; k < 28; k++) p.Liq[n * 28 + k] = v[k];
+            }
+        }
+        unsafe
+        {
+            for (int L = 0; L < 2; L++)
+            {
+                bool on = L == 0 ? cfg.EnPaint1 : cfg.EnPaint2;
+                var dabs = L == 0 ? cfg.Paint1Dabs : cfg.Paint2Dabs;
+                if (!on || dabs.Length == 0) continue;
+                int o = L * 12;
+                p.PaintL[o] = Math.Clamp(L == 0 ? cfg.Paint1Opacity : cfg.Paint2Opacity, 0f, 1f);
+                p.PaintL[o + 1] = L == 0 ? cfg.Paint1Depth : cfg.Paint2Depth;
+                p.PaintL[o + 2] = Math.Max(L == 0 ? cfg.Paint1DepthSoft : cfg.Paint2DepthSoft, 0.0005f);
+                p.PaintL[o + 3] = L == 0 ? cfg.Paint1Blend : cfg.Paint2Blend;
+                p.PaintL[o + 4] = L == 0 ? cfg.Paint1Glow : cfg.Paint2Glow;
+                p.PaintL[o + 5] = L == 0 ? cfg.Paint1GlowSize : cfg.Paint2GlowSize;
+                p.PaintL[o + 6] = (L == 0 ? cfg.Paint1InScene : cfg.Paint2InScene) ? 1f : 0f;
+                p.PaintL[o + 7] = L == 0 ? cfg.Paint1Soften : cfg.Paint2Soften;
+                p.PaintL[o + 8] = PaintUpload.Shown(L);
+            }
+        }
+        p.SkyAmount = cfg.EnSky && cfg.SkyName.Length > 0 ? Math.Clamp(cfg.SkyAmount, 0f, 1f) : 0f;
+        p.SkyReach = cfg.SkyReach; p.SkyEdge = cfg.SkyEdge; p.SkyScale = cfg.SkyScale;
+        p.SkyOffX = cfg.SkyOffX; p.SkyOffY = cfg.SkyOffY; p.SkyFlip = cfg.SkyFlip ? 1f : 0f; p.SkyAspect = SkyUpload.Aspect;
+        p.SkyBright = cfg.SkyBright; p.SkyMatch = cfg.SkyMatch; p.SkyBlur = cfg.SkyBlur; p.SkyRev = SkyUpload.Rev;
+        p.SkyTemp = cfg.SkyTemp; p.SkyWrap = cfg.SkyWrap; p.ZoneSky = cfg.ZoneSky;
+        p.LvAmount = cfg.EnLevels ? Math.Clamp(cfg.LvAmount, 0f, 1f) : 0f;
+        p.LvInBlack = cfg.LvInBlack; p.LvInWhite = cfg.LvInWhite; p.LvGamma = cfg.LvGamma;
+        p.LvOutBlack = cfg.LvOutBlack; p.LvOutWhite = cfg.LvOutWhite; p.ZoneLevels = cfg.ZoneLevels;
+        p.CdlAmount = cfg.EnCdl ? Math.Clamp(cfg.CdlAmount, 0f, 1f) : 0f;
+        p.CdlSlopeR = cfg.CdlSlopeR; p.CdlSlopeG = cfg.CdlSlopeG; p.CdlSlopeB = cfg.CdlSlopeB;
+        p.CdlOffR = cfg.CdlOffR; p.CdlOffG = cfg.CdlOffG; p.CdlOffB = cfg.CdlOffB;
+        p.CdlPowR = Math.Max(cfg.CdlPowR, 0.01f); p.CdlPowG = Math.Max(cfg.CdlPowG, 0.01f); p.CdlPowB = Math.Max(cfg.CdlPowB, 0.01f);
+        p.CdlSat = cfg.CdlSat; p.ZoneCdl = cfg.ZoneCdl;
+        p.PalAmount = cfg.EnPal ? Math.Clamp(cfg.PalAmount, 0f, 1f) : 0f;
+        p.PalCount = Math.Clamp(cfg.PalCount, 0, 32); p.PalDither = cfg.PalDither; p.PalPixel = Math.Clamp(cfg.PalPixel, 1f, 64f);
+        p.ZonePal = cfg.ZonePal;
+        unsafe
+        {
+            var pc = cfg.PalColors ?? Array.Empty<float>();
+            for (int k = 0; k < 32; k++)
+            {
+                p.Pal[k * 4] = k * 3 + 2 < pc.Length ? pc[k * 3] : 0f;
+                p.Pal[k * 4 + 1] = k * 3 + 2 < pc.Length ? pc[k * 3 + 1] : 0f;
+                p.Pal[k * 4 + 2] = k * 3 + 2 < pc.Length ? pc[k * 3 + 2] : 0f;
+                p.Pal[k * 4 + 3] = 1f;
+            }
+        }
+        p.FlareAmount = cfg.EnFlare ? Math.Clamp(cfg.FlareAmount, 0f, 2f) : 0f;
+        p.FlareX = cfg.FlareX; p.FlareY = cfg.FlareY; p.FlareSize = cfg.FlareSize;
+        p.FlareR = cfg.FlareR; p.FlareG = cfg.FlareG; p.FlareB = cfg.FlareB; p.FlareGhosts = cfg.FlareGhosts;
+        p.FlareStar = cfg.FlareStar; p.FlareRays = cfg.FlareRays; p.FlareHalo = cfg.FlareHalo; p.ZoneFlare = cfg.ZoneFlare;
+        p.PatAmount = cfg.EnPattern && cfg.PatternName.Length > 0 ? Math.Clamp(cfg.PatternAmount, 0f, 1f) : 0f;
+        p.PatScale = cfg.PatternScale; p.PatBlend = cfg.PatternBlend; p.PatMono = cfg.PatternMono ? 1f : 0f;
+        p.ZonePat = cfg.ZonePattern; p.PatRev = PatternUpload.Rev; p.PatAspect = PatternUpload.Aspect; p.PatContrast = cfg.PatternContrast;
+        p.GoAmount = cfg.EnGradOver && cfg.GradOverStops.Length >= 8 ? Math.Clamp(cfg.GradOverAmount, 0f, 1f) : 0f;
+        p.GoType = cfg.GradOverType; p.GoAngle = cfg.GradOverAngle; p.GoPos = cfg.GradOverPos;
+        p.GoLength = cfg.GradOverLength; p.GoCx = cfg.GradOverCx; p.GoCy = cfg.GradOverCy; p.GoBlend = cfg.GradOverBlend;
+        p.ZoneGo = cfg.ZoneGradOver; p.GoReverse = cfg.GradOverReverse ? 1f : 0f; p.GoPad0 = GradeUpload.StripRev;
+        p.LutSize = GradeUpload.LutSize;
+        p.LutAmount = cfg.EnLut && p.LutSize > 1 ? Math.Clamp(cfg.LutAmount, 0f, 1f) : 0f;
+        p.ZoneLut = cfg.ZoneLut; p.LutRev = GradeUpload.LutRev;
+        p.CurvesAmount = cfg.EnCurves ? Math.Clamp(cfg.CurvesAmount, 0f, 1f) : 0f;
+        p.ZoneCurves = cfg.ZoneCurves; p.StripRev = GradeUpload.StripRev;
+        p.GradStripOn = cfg.GradMapStops.Length >= 8 ? 1f : 0f;
+        p.BwAmount = cfg.EnBw ? Math.Clamp(cfg.BwAmount, 0f, 1f) : 0f;
+        p.BwReds = cfg.BwReds; p.BwYellows = cfg.BwYellows; p.BwGreens = cfg.BwGreens;
+        p.BwCyans = cfg.BwCyans; p.BwBlues = cfg.BwBlues; p.BwMagentas = cfg.BwMagentas; p.ZoneBw = cfg.ZoneBw;
+        p.BwTintR = cfg.BwTintR; p.BwTintG = cfg.BwTintG; p.BwTintB = cfg.BwTintB; p.BwTintAmt = cfg.BwTint;
         GateGroups(ref p, cfg);
         return p;
     }
@@ -645,6 +755,8 @@ public sealed class LiveOverlay : IDisposable
             if (cfg.GuideThirds) { V(1f / 3f, col, 1.2f); V(2f / 3f, col, 1.2f); H(1f / 3f, col, 1.2f); H(2f / 3f, col, 1.2f); }
             if (cfg.GuideGolden) { V(0.382f, col, 1.2f); V(0.618f, col, 1.2f); H(0.382f, col, 1.2f); H(0.618f, col, 1.2f); }
             if (cfg.GuideCenter) { V(0.5f, col, 1.2f); H(0.5f, col, 1.2f); }
+            foreach (var l in GuideLines.For(cfg, fh > 0f ? fw / fh : 1f))
+                dl.AddLine(new Vector2(rx0 + fw * l.X0, ry0 + fh * l.Y0), new Vector2(rx0 + fw * l.X1, ry0 + fh * l.Y1), col, 1.2f);
             if (cfg.GuideHorizon) H(Math.Clamp(cfg.GuideHorizonY, 0f, 1f), ImGui.GetColorU32(new Vector4(1f, 0.78f, 0.24f, 0.55f * a)), 1.6f);
         }
     }
@@ -1118,6 +1230,205 @@ public sealed class LiveOverlay : IDisposable
 
     private Vector2 _textGrab;
 
+    private StrokeBuilder? _stroke;
+    private bool _strokeErase;
+    private Vector2 _strokeLast;
+    private readonly Dictionary<string, IDalamudTextureWrap?> _tipThumbs = new();
+
+    private nint TipHandle(string key)
+    {
+        string file = BrushLibrary.TipFile(key);
+        if (file.Length == 0) return 0;
+        try
+        {
+            var wrap = Services.TextureProvider.GetFromFile(file).GetWrapOrDefault();
+            return wrap == null ? 0 : (nint)wrap.Handle.Handle;
+        }
+        catch { return 0; }
+    }
+
+    private static string PaintTargetName(int t) => t switch { 1 => "liquid 1", 2 => "liquid 2", 3 => "paint layer 1", _ => "paint layer 2" };
+
+    private static bool PaintTargetOn(PluginConfig c, int t) => t switch
+    {
+        1 or 2 => false,
+        3 => c.EnPaint1, 4 => c.EnPaint2, _ => false,
+    };
+
+    internal static (float[] Dabs, string[] Tips) PaintTargetGet(PluginConfig c, int t) => Painting.Get(c, t);
+    internal static void PaintTargetSet(PluginConfig c, int t, float[] dabs, string[] tips) => Painting.Set(c, t, dabs, tips);
+
+    private long _paintSaveAt;
+    private void SavePaintSoon() => _paintSaveAt = Environment.TickCount64 + 1500;
+
+    private void DrawPainting(PluginConfig cfg)
+    {
+        int n = cfg.PaintingTarget;
+        if ((n < 1 || n > 4 || !_gate.IsActive || !PaintTargetOn(cfg, n)) && _paintSaveAt != 0) { _paintSaveAt = 0; cfg.Save(); }
+        if (n < 1 || n > 4) { cfg.PaintingTarget = 0; return; }
+        if (!_gate.IsActive || !PaintTargetOn(cfg, n)) { cfg.PaintingTarget = 0; _stroke = null; return; }
+
+        var vp = ImGui.GetMainViewport();
+        ImGui.SetNextWindowPos(vp.Pos);
+        ImGui.SetNextWindowSize(vp.Size);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, new Vector4(0f, 0f, 0f, 0f));
+        bool begun = ImGui.Begin("##gps_paint",
+            ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoResize |
+            ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoBringToFrontOnFocus |
+            ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav | ImGuiWindowFlags.NoScrollWithMouse);
+        if (begun)
+        {
+            ImGui.InvisibleButton("##gps_paint_canvas", vp.Size, ImGuiButtonFlags.MouseButtonLeft | ImGuiButtonFlags.MouseButtonRight);
+            var mouse = ImGui.GetMousePos();
+            float fw = Math.Max(vp.Size.X, 1f), fh = Math.Max(vp.Size.Y, 1f), aspect = fw / fh;
+            var at = new Vector2((mouse.X - vp.Pos.X) / fw, (mouse.Y - vp.Pos.Y) / fh);
+
+            float wheel = ImGui.GetIO().MouseWheel;
+            if (ImGui.IsItemHovered() && wheel != 0f)
+                cfg.PaintBrush = Math.Clamp(cfg.PaintBrush * MathF.Pow(1.15f, wheel), 0.002f, 0.6f);
+            float r = cfg.PaintBrush;
+            var brush = BrushLibrary.Find(cfg.PaintTipKey) ?? BrushLibrary.Find(BrushLibrary.RoundKey);
+            bool layer = n >= 3;
+
+            if (ImGui.IsItemActivated())
+            {
+                _strokeErase = ImGui.IsMouseDown(ImGuiMouseButton.Right);
+                var (had, tips) = PaintTargetGet(cfg, n);
+                var tipsCopy = (string[])tips.Clone();
+                int tip = Painting.TipIndex(ref tipsCopy, brush?.Key ?? BrushLibrary.RoundKey);
+                int[]? frames = brush?.Frames is { Count: > 1 } fr ? fr.Select(k => Painting.TipIndex(ref tipsCopy, k)).ToArray() : null;
+                _stroke = new StrokeBuilder(brush, tip, r, aspect,
+                    layer ? cfg.PaintR : 1f, layer ? cfg.PaintG : 1f, layer ? cfg.PaintB : 1f,
+                    cfg.PaintFlow, _strokeErase, Environment.TickCount, cfg.PaintSpacing,
+                    buildUp: layer, limit: Painting.Room(had), frames: frames);
+                _stroke.MoveTo(at.X, at.Y);
+                _strokeLast = at;
+            }
+            if (ImGui.IsItemActive() && _stroke != null && (at - _strokeLast).LengthSquared() > 1e-10f)
+            {
+                _stroke.LineTo(at.X, at.Y);
+                _strokeLast = at;
+            }
+            if (ImGui.IsItemDeactivated() && _stroke != null)
+            {
+                var (dabs, tips) = PaintTargetGet(cfg, n);
+                var tipsCopy = (string[])tips.Clone();
+                Painting.TipIndex(ref tipsCopy, brush?.Key ?? BrushLibrary.RoundKey);
+                if (brush?.Frames is { Count: > 1 } fr2) foreach (var k in fr2) Painting.TipIndex(ref tipsCopy, k);
+                PaintTargetSet(cfg, n, Painting.Append(dabs, _stroke.Dabs), tipsCopy);
+                _stroke = null;
+                SavePaintSoon();
+            }
+            if (ImGui.GetIO().KeyCtrl && ImGui.IsKeyPressed(ImGuiKey.Z) && _stroke == null)
+            {
+                var (dabs, tips) = PaintTargetGet(cfg, n);
+                PaintTargetSet(cfg, n, Painting.UndoStroke(dabs), tips);
+                SavePaintSoon();
+            }
+            if (ImGui.IsKeyPressed(ImGuiKey.Escape)) { cfg.PaintingTarget = 0; _stroke = null; }
+            if (_paintSaveAt != 0 && _stroke == null && Environment.TickCount64 >= _paintSaveAt) { _paintSaveAt = 0; cfg.Save(); }
+
+            var dl = ImGui.GetWindowDrawList();
+            var col = layer ? new Vector4(cfg.PaintR, cfg.PaintG, cfg.PaintB, 0.85f * cfg.PaintFlow)
+                            : (n == 1 ? new Vector4(cfg.Liq1R, cfg.Liq1G, cfg.Liq1B, 0.8f) : new Vector4(cfg.Liq2R, cfg.Liq2G, cfg.Liq2B, 0.8f));
+            if (_strokeErase) col = new Vector4(1f, 1f, 1f, 0.25f);
+            uint fill = ImGui.GetColorU32(col);
+            if (_stroke != null)
+            {
+                nint tex = TipHandle(brush?.Key ?? "");
+                var d = _stroke.Dabs;
+                float tw = brush?.W ?? 1, th = brush?.H ?? 1, round = brush?.Roundness ?? 1f;
+                for (int i = 0; i + Painting.Stride <= d.Count; i += Painting.Stride)
+                {
+                    var c = vp.Pos + new Vector2(d[i] * fw, d[i + 1] * fh);
+                    float rr = d[i + 2] * fh;
+                    if (tex == 0) { dl.AddCircleFilled(c, rr, fill, 20); continue; }
+                    float sw = tw >= th ? rr : rr * tw / th, sh = (th >= tw ? rr : rr * th / tw) * round;
+                    float ca = MathF.Cos(d[i + 5]), sa = MathF.Sin(d[i + 5]);
+                    Vector2 X = new(ca * sw, sa * sw), Y = new(-sa * sh, ca * sh);
+                    int flips = Painting.Flips(d[i + 3]);
+                    float u0 = (flips & 1) != 0 ? 1f : 0f, u1 = 1f - u0, v0 = (flips & 2) != 0 ? 1f : 0f, v1 = 1f - v0;
+                    dl.AddImageQuad(new ImTextureID(tex), c - X - Y, c + X - Y, c + X + Y, c - X + Y,
+                                    new Vector2(u0, v0), new Vector2(u1, v0), new Vector2(u1, v1), new Vector2(u0, v1), fill);
+                }
+            }
+            uint dark = ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.8f));
+            uint line = ImGui.GetColorU32(_strokeErase && ImGui.IsItemActive()
+                ? new Vector4(1f, 0.45f, 0.4f, 0.95f) : new Vector4(0.35f, 1f, 0.55f, 0.95f));
+            dl.AddCircle(mouse, r * fh, dark, 48, 3f);
+            dl.AddCircle(mouse, r * fh, line, 48, 1.4f);
+
+            var font = ImGui.GetFont();
+            string bname = brush?.Name ?? "Round";
+            string hint = $"Painting {PaintTargetName(n)} with {bname} \u2014 left drag paints, right drag erases, wheel sizes the brush, Ctrl+Z undoes a stroke. Esc when done.";
+            var (cur, _) = PaintTargetGet(cfg, n);
+            if (Painting.Room(cur) == 0 || (_stroke?.Full ?? false))
+            {
+                string nm = PaintTargetName(n);
+                hint += $"\n{char.ToUpper(nm[0]) + nm[1..]} is full: undo or clear some strokes to paint more. Nothing already painted is removed.";
+                line = ImGui.GetColorU32(new Vector4(1f, 0.55f, 0.35f, 1f));
+            }
+            var tp = new Vector2(vp.Pos.X + 24f, vp.Pos.Y + 24f);
+            dl.AddText(font, 18f, tp + new Vector2(1f, 1f), dark, hint);
+            dl.AddText(font, 18f, tp, line, hint);
+        }
+        ImGui.End();
+        ImGui.PopStyleColor();
+        ImGui.PopStyleVar();
+    }
+
+    private void DrawLiquidPointPick(PluginConfig cfg)
+    {
+        int n = cfg.PickingLiqPoint;
+        if (n == 0) return;
+        if (n < 1 || n > 2 || !_gate.IsActive || !(n == 1 ? cfg.EnLiq1 : cfg.EnLiq2)) { cfg.PickingLiqPoint = 0; return; }
+
+        var vp = ImGui.GetMainViewport();
+        ImGui.SetNextWindowPos(vp.Pos);
+        ImGui.SetNextWindowSize(vp.Size);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, new Vector4(0f, 0f, 0f, 0f));
+        bool begun = ImGui.Begin("##gps_liq_pick",
+            ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoResize |
+            ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoBringToFrontOnFocus |
+            ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav | ImGuiWindowFlags.NoScrollWithMouse);
+        if (begun)
+        {
+            ImGui.InvisibleButton("##gps_liq_pick_canvas", vp.Size);
+            var mouse = ImGui.GetMousePos();
+            float fw = Math.Max(vp.Size.X, 1f), fh = Math.Max(vp.Size.Y, 1f);
+            float x = Math.Clamp((mouse.X - vp.Pos.X) / fw, 0f, 1f), y = Math.Clamp((mouse.Y - vp.Pos.Y) / fh, 0f, 1f);
+            if (ImGui.IsItemClicked())
+            {
+                if (n == 1) { cfg.Liq1FocusX = x; cfg.Liq1FocusY = y; cfg.Liq1Picked = true; } else { cfg.Liq2FocusX = x; cfg.Liq2FocusY = y; cfg.Liq2Picked = true; }
+                cfg.PickingLiqPoint = 0;
+                cfg.Save();
+            }
+            if (ImGui.IsKeyPressed(ImGuiKey.Escape)) cfg.PickingLiqPoint = 0;
+
+            var dl = ImGui.GetWindowDrawList();
+            uint dark = ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.8f));
+            uint line = ImGui.GetColorU32(new Vector4(0.35f, 1f, 0.55f, 0.95f));
+            foreach (var (w, col) in new[] { (3f, dark), (1.4f, line) })
+            {
+                dl.AddLine(mouse - new Vector2(18f, 0f), mouse - new Vector2(5f, 0f), col, w);
+                dl.AddLine(mouse + new Vector2(5f, 0f), mouse + new Vector2(18f, 0f), col, w);
+                dl.AddLine(mouse - new Vector2(0f, 18f), mouse - new Vector2(0f, 5f), col, w);
+                dl.AddLine(mouse + new Vector2(0f, 5f), mouse + new Vector2(0f, 18f), col, w);
+            }
+            bool onChar = n == 1 ? LiquidPaint.OnCharacter(cfg.ZoneLiq1, cfg.Liq1OnLens, cfg.Liq1AtPoint) : LiquidPaint.OnCharacter(cfg.ZoneLiq2, cfg.Liq2OnLens, cfg.Liq2AtPoint);
+            string hint = onChar ? $"Click on the character liquid {n} should lie on. Esc to cancel."
+                                 : $"Click the surface liquid {n} should lie on \u2014 a wound, a cheek, a wall. Esc to cancel.";
+            var tp = new Vector2(vp.Pos.X + 24f, vp.Pos.Y + 24f);
+            dl.AddText(ImGui.GetFont(), 18f, tp + new Vector2(1f, 1f), dark, hint);
+            dl.AddText(ImGui.GetFont(), 18f, tp, line, hint);
+        }
+        ImGui.End();
+        ImGui.PopStyleColor();
+        ImGui.PopStyleVar();
+    }
+
     private void DrawTextPlacement(PluginConfig cfg)
     {
         int n = cfg.PlacingText;
@@ -1221,29 +1532,32 @@ public sealed class LiveOverlay : IDisposable
         if (cfg.GuideThirds) { V(1f / 3f, 1, 1, 1, gc, th); V(2f / 3f, 1, 1, 1, gc, th); H(1f / 3f, 1, 1, 1, gc, th); H(2f / 3f, 1, 1, 1, gc, th); }
         if (cfg.GuideGolden) { V(0.382f, 1, 1, 1, gc, th); V(0.618f, 1, 1, 1, gc, th); H(0.382f, 1, 1, 1, gc, th); H(0.618f, 1, 1, 1, gc, th); }
         if (cfg.GuideCenter) { V(0.5f, 1, 1, 1, gc, th); H(0.5f, 1, 1, 1, gc, th); }
+        GuideLines.Burn(rgba, w, h, GuideLines.For(cfg, (float)w / h), 1.2f * scale, gc);
         if (cfg.GuideHorizon) H(Math.Clamp(cfg.GuideHorizonY, 0f, 1f), 1f, 0.78f, 0.24f, 0.55f * a, thH);
     }
 
-    public void SuggestGrade(PluginConfig cfg, Action<string> done)
+    internal void AnalyseShot(PluginConfig cfg, Action<GradeSuggest.Analysis?, string> done)
     {
         var cap = _capture;
-        if (cap is null) { done("No frame captured yet — enter gpose with live preview on."); return; }
+        if (cap is null) { done(null, "No picture yet: enter gpose and open the preview first."); return; }
         bool swap = cfg.SwapRedBlue;
+        var depth = _gpu?.DepthGrid;
+        var grid = depth?.Grid is { } g ? (float[])g.Clone() : null;
+        int gw = depth?.W ?? 0, gh = depth?.H ?? 0;
         _captureHolds++;
-
         _ = Task.Run(async () =>
         {
-            Vector3? dom = null;
+            GradeSuggest.Analysis? an = null;
             string error = "";
             try
             {
                 var (spec, bytes) = await Services.TextureReadback.GetRawImageAsync(cap).ConfigureAwait(false);
-                dom = DominantColor(spec.Width, spec.Height, bytes, swap);
+                an = GradeSuggest.Analyse(bytes, spec.Width, spec.Height, swap, grid, gw, gh);
             }
             catch (Exception ex)
             {
-                Services.Log.Error(ex, "SuggestGrade failed");
-                error = $"error: {ex.Message}";
+                Services.Log.Error(ex, "AnalyseShot failed");
+                error = "Could not read the picture: " + ex.Message;
             }
             _onRender.Enqueue(() =>
             {
@@ -1252,11 +1566,7 @@ public sealed class LiveOverlay : IDisposable
                     foreach (var held in _heldCaptures) held.Dispose();
                     _heldCaptures.Clear();
                 }
-                if (dom is not { } d) { done(error); return; }
-                ApplyPalette(cfg, d);
-                cfg.Save();
-                int R = (int)(d.X * 255), G = (int)(d.Y * 255), B = (int)(d.Z * 255);
-                done($"Grade suggested from character (#{R:X2}{G:X2}{B:X2}).");
+                done(an, error);
             });
         });
     }
@@ -1270,58 +1580,6 @@ public sealed class LiveOverlay : IDisposable
         if (wrap == null) return;
         if (_captureHolds > 0) _heldCaptures.Add(wrap);
         else wrap.Dispose();
-    }
-
-    private static Vector3 DominantColor(int w, int h, byte[] px, bool swap)
-    {
-        int x0 = w * 20 / 100, x1 = w * 80 / 100;
-        int y0 = h * 12 / 100, y1 = h * 92 / 100;
-        int stride = w * 4;
-        double sr = 0, sg = 0, sb = 0, sw = 0;
-        for (int y = y0; y < y1; y += 2)
-        {
-            int row = y * stride;
-            for (int x = x0; x < x1; x += 2)
-            {
-                int i = row + x * 4;
-                float r = px[i] / 255f, g = px[i + 1] / 255f, b = px[i + 2] / 255f;
-                if (swap) (r, b) = (b, r);
-                float lum = 0.299f * r + 0.587f * g + 0.114f * b;
-                if (lum < 0.06f || lum > 0.95f) continue;
-                float sat = MathF.Max(r, MathF.Max(g, b)) - MathF.Min(r, MathF.Min(g, b));
-                float wgt = sat * sat + 0.02f;
-                sr += r * wgt; sg += g * wgt; sb += b * wgt; sw += wgt;
-            }
-        }
-        if (sw < 1e-5) return new Vector3(0.5f);
-        return new Vector3((float)(sr / sw), (float)(sg / sw), (float)(sb / sw));
-    }
-
-    private static float C01(float v) => v < 0f ? 0f : v > 1f ? 1f : v;
-
-    private static void ApplyPalette(PluginConfig cfg, Vector3 dom)
-    {
-        float lum = 0.299f * dom.X + 0.587f * dom.Y + 0.114f * dom.Z;
-        var chroma = dom - new Vector3(lum);
-        var comp = new Vector3(lum) - chroma;
-        var domTint = new Vector3(0.5f) + chroma * 0.8f;
-        var compTint = new Vector3(0.5f) - chroma * 0.8f;
-
-        cfg.CbHighR = C01(domTint.X); cfg.CbHighG = C01(domTint.Y); cfg.CbHighB = C01(domTint.Z);
-        cfg.CbShadowR = C01(compTint.X); cfg.CbShadowG = C01(compTint.Y); cfg.CbShadowB = C01(compTint.Z);
-        cfg.CbMidR = cfg.CbMidG = cfg.CbMidB = 0.5f;
-        cfg.ColorBalance = 0.45f; cfg.EnColorBalance = true;
-
-        cfg.ToHighR = C01(dom.X); cfg.ToHighG = C01(dom.Y); cfg.ToHighB = C01(dom.Z);
-        cfg.ToShadowR = C01(comp.X); cfg.ToShadowG = C01(comp.Y); cfg.ToShadowB = C01(comp.Z);
-
-        cfg.StHighR = C01(domTint.X); cfg.StHighG = C01(domTint.Y); cfg.StHighB = C01(domTint.Z);
-        cfg.StShadowR = C01(compTint.X); cfg.StShadowG = C01(compTint.Y); cfg.StShadowB = C01(compTint.Z);
-
-        var light = Vector3.Lerp(dom, new Vector3(1f), 0.5f);
-        cfg.GmShadowR = C01(comp.X * 0.35f); cfg.GmShadowG = C01(comp.Y * 0.35f); cfg.GmShadowB = C01(comp.Z * 0.35f);
-        cfg.GmMidR = C01(dom.X * 0.8f); cfg.GmMidG = C01(dom.Y * 0.8f); cfg.GmMidB = C01(dom.Z * 0.8f);
-        cfg.GmHighR = C01(light.X); cfg.GmHighG = C01(light.Y); cfg.GmHighB = C01(light.Z);
     }
 
     private static bool ParamsEqual(in GpuRenderer.Params a, in GpuRenderer.Params b)
@@ -1348,6 +1606,7 @@ public sealed class LiveOverlay : IDisposable
         if (!c.EnCel) p.CelAmount = 0f;
         if (!c.EnTechnicolor) { p.TechniAmount = 0f; p.Techni2Amount = 0f; }
         if (!c.EnFog) p.FogStrength = 0f;
+        if (!c.EnMist) p.MistAmount = 0f;
         if (!c.EnSubjectIso) p.BgPushStrength = 0f;
         if (!c.EnRim) { p.RimStrength = 0f; p.SubjectPop = 0f; }
         if (!c.EnBackdrop) { p.BgRecolor = 0f; p.BgWarp = 0; }
@@ -1541,7 +1800,7 @@ public sealed class LiveOverlay : IDisposable
 
     private void DrawRegions(PluginConfig cfg, in GpuRenderer.Params baseP, nint srcPtr, nint depthSrv, int w, int h,
                              float depthScaleX, float depthScaleY, bool depthTrusted, nint[] memeSrvs, bool inputsMoved,
-                             Vector2 pos, Vector2 size)
+                             Vector2 pos, Vector2 size, List<nint>? collect = null)
     {
         bool suppressed = baseP.DebugView != 0 || baseP.Bypass != 0;
         Span<bool> used = stackalloc bool[PieceSlots];
@@ -1573,7 +1832,8 @@ public sealed class LiveOverlay : IDisposable
                         _regionHave[k] = true;
                     }
                 }
-                if (_regionHave[k] && _regionOut[k] != 0)
+                if (_regionHave[k] && _regionOut[k] != 0 && collect != null) collect.Add(_regionOut[k]);
+                else if (_regionHave[k] && _regionOut[k] != 0)
                     BlitOverGame(new ImTextureID(_regionOut[k]), pos, size, _gposeRects);
             }
         }

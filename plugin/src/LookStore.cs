@@ -14,12 +14,29 @@ public static partial class LookStore
         "Version", "OutputDirectory", "LivePreview", "DebugShowDepth",
         "DebugShowGate", "DebugShowClipping", "Bypass", "SwapRedBlue", "FlipVertical",
         "ShowGuides", "GuideThirds", "GuideGolden", "GuideCenter", "GuideHorizon", "GuideHorizonY", "GuideOpacity",
+        "GuideDiagonals", "GuideTriangle", "GuideSpiral", "GuideMargin", "GuideTurn", "DebugShowBlur",
         "ExportAspect", "ShowExportFrame", "ExportScale", "ExportFormat", "ExportJpegQuality",
         "EmbedLookInPng", "ExportTransparent", "DebugShowMatte",
         "DebugShowMask", "MaskShowWhich", "PlacingMask", "PlacingText", "LoadFromBase",
+        "Liq1ShowWhere", "Liq2ShowWhere", "PickingLiqPoint",
+        "UiAccentR", "UiAccentG", "UiAccentB", "UiRailIcons", "UiCompact", "UiPage",
+        "PaintingTarget", "PaintBrush", "PaintTipKey", "PaintR", "PaintG", "PaintB", "PaintFlow", "PaintSpacing",
         "FreezeAnimation", "HoldFrame",
         "Pinned", "PinnedLooks",
     };
+
+    private static readonly HashSet<string> LookStrings = new() { "LutName", "GradMapName", "SkyName", "GradOverName", "PatternName", "PalName" };
+
+    private static bool IsPointList(string name) => name is "CurveRgb" or "CurveR" or "CurveG" or "CurveB" or "GradMapStops" or "GradOverStops" or "GradOverAlpha";
+
+    private static float[] SanitisePoints(float[] a, int stride, bool curve = true)
+    {
+        int n = Math.Min(a.Length / stride, 64);
+        var o = new List<float>(n * stride);
+        for (int i = 0; i < n * stride; i++) o.Add(float.IsFinite(a[i]) ? Math.Clamp(a[i], 0f, 1f) : 0f);
+        if (curve && o.Count < 4) return new[] { 0f, 0f, 1f, 1f };
+        return o.ToArray();
+    }
 
     public static string FolderPath
     {
@@ -107,17 +124,44 @@ public static partial class LookStore
 
     private static readonly PropertyInfo[] Props = typeof(PluginConfig).GetProperties();
 
-    public static string Capture(PluginConfig cfg, bool forSharing = false, Part part = Part.All)
+    public static string Capture(PluginConfig cfg, bool forSharing = false, Part part = Part.All, bool withPaintings = true)
     {
         var dict = new Dictionary<string, object?>();
         foreach (var p in Props)
         {
             if (!p.CanRead || !p.CanWrite || Exclude.Contains(p.Name)) continue;
+            if (!withPaintings && (Painting.IsPainting(p.Name) || Painting.IsTipList(p.Name))) continue;
             if (forSharing && NotShareable.Contains(p.Name)) continue;
             if (part != Part.All && PartOf(p.Name) != part && !IsAlwaysCarried(p.Name)) continue;
             dict[p.Name] = p.GetValue(cfg);
         }
         return JsonSerializer.Serialize(dict, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    public sealed record Snapshot(string Json, object?[] Paint)
+    {
+        public static readonly Snapshot None = new("", Array.Empty<object?>());
+        public bool IsNone => Json.Length == 0;
+
+        public bool SameAs(Snapshot o)
+        {
+            if (!string.Equals(Json, o.Json, StringComparison.Ordinal) || Paint.Length != o.Paint.Length) return false;
+            for (int k = 0; k < Paint.Length; k++) if (!ReferenceEquals(Paint[k], o.Paint[k])) return false;
+            return true;
+        }
+    }
+
+    private static readonly System.Reflection.PropertyInfo[] PaintProps =
+        typeof(PluginConfig).GetProperties().Where(p => Painting.IsPainting(p.Name) || Painting.IsTipList(p.Name)).OrderBy(p => p.Name).ToArray();
+
+    public static Snapshot Snap(PluginConfig cfg)
+        => new(Capture(cfg, withPaintings: false), PaintProps.Select(p => p.GetValue(cfg)).ToArray());
+
+    public static void Restore(Snapshot s, PluginConfig cfg)
+    {
+        Apply(s.Json, cfg, Part.All);
+        for (int k = 0; k < PaintProps.Length && k < s.Paint.Length; k++)
+            if (s.Paint[k] != null) PaintProps[k].SetValue(cfg, s.Paint[k]);
     }
 
     public static bool SaveToFile(string path, PluginConfig cfg, out string error)
@@ -266,7 +310,9 @@ public static partial class LookStore
                     if (arr != null)
                     {
                         int want = (p.GetValue(cfg) as float[])?.Length ?? arr.Length;
-                        if (arr.Length == want) p.SetValue(cfg, arr);
+                        if (Painting.IsPainting(p.Name)) p.SetValue(cfg, Painting.Sanitise(arr));
+                        else if (IsPointList(p.Name)) p.SetValue(cfg, SanitisePoints(arr, p.Name is "GradMapStops" or "GradOverStops" ? 4 : 2, p.Name.StartsWith("Curve")));
+                        else if (arr.Length == want) p.SetValue(cfg, arr);
                         else if (arr.Length == 180 && want == 224)
                         {
                             var up = new float[224];
@@ -287,7 +333,13 @@ public static partial class LookStore
                 else if (p.PropertyType == typeof(string[]))
                 {
                     var arr = el.Deserialize<string[]>();
-                    if (arr != null && arr.Length == 8) p.SetValue(cfg, arr);
+                    if (Painting.IsTipList(p.Name)) p.SetValue(cfg, Painting.SanitiseTips(arr));
+                    else if (arr != null && arr.Length == 8) p.SetValue(cfg, arr);
+                }
+                else if (p.PropertyType == typeof(string) && LookStrings.Contains(p.Name))
+                {
+                    var s = el.GetString() ?? "";
+                    p.SetValue(cfg, s.Length > 260 ? s[..260] : s);
                 }
                 else if (p.PropertyType == typeof(string) && p.Name.EndsWith("Overrides", StringComparison.Ordinal))
                 {

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.IO;
 using System.Numerics;
+using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.ImGuiFileDialog;
@@ -23,16 +24,16 @@ public sealed class MainWindow : Window, IDisposable
     private string _pendingLoad = "";
     private string _lookSel = "";
     private string _confirmDelete = "";
-    private readonly List<string> _undo = new();
-    private readonly List<string> _redo = new();
-    private string _baseline = "";
+    private readonly List<LookStore.Snapshot> _undo = new();
+    private readonly List<LookStore.Snapshot> _redo = new();
+    private LookStore.Snapshot _baseline = LookStore.Snapshot.None;
     private const int UndoDepth = 60;
     private int _applyPart;
     private int _savePart;
 
     private string _peekBackup = "";
 
-    private string _loadedSnapshot = "";
+    private LookStore.Snapshot _loadedSnapshot = LookStore.Snapshot.None;
     private bool _editedSinceLoad;
 
     private static readonly string[] UiScopeModes = { "Both", "Foreground only", "Background only" };
@@ -99,12 +100,13 @@ public sealed class MainWindow : Window, IDisposable
         _gate = gate;
         _live = live;
         _lookList = LookStore.List();
-        Size = new Vector2(500, 600);
+        Flags = ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
+        Size = new Vector2(820, 720);
         SizeCondition = ImGuiCond.FirstUseEver;
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(440, 380),
-            MaximumSize = new Vector2(1000, 1400),
+            MinimumSize = new Vector2(480, 420),
+            MaximumSize = new Vector2(1600, 1600),
         };
     }
 
@@ -132,47 +134,71 @@ public sealed class MainWindow : Window, IDisposable
         _saveQuietAt = now + SaveQuietMs;
     }
 
+    private enum Page { Looks, Color, Camera, Light, Subject, Background, Effects, Overlays, Export }
+
+    private static readonly (FontAwesomeIcon Icon, string Name, string Sub)[] PageInfo =
+    {
+        (FontAwesomeIcon.Palette, "Looks", "Start from a look, or keep the one you made"),
+        (FontAwesomeIcon.SlidersH, "Color", "The grade, tone tools, curves, lookups and masks"),
+        (FontAwesomeIcon.Camera, "Camera", "Depth of field, tilt-shift, lens, film and warp"),
+        (FontAwesomeIcon.Lightbulb, "Light", "Glow, flares, spotlight, backlight, gobos and shadows"),
+        (FontAwesomeIcon.User, "Subject", "Rim, skin, softening, wet skin and liquids"),
+        (FontAwesomeIcon.Mountain, "Background", "Backdrops, sky, mist, fog and the foreground layer"),
+        (FontAwesomeIcon.Magic, "Effects", "Ink, cel, halftone, analog, textures and pixel art"),
+        (FontAwesomeIcon.LayerGroup, "Overlays", "Paint, elements, captions and composition guides"),
+        (FontAwesomeIcon.FileExport, "Export", "Save the shot: size, format, frame and corners"),
+    };
+
+    private Theme.StyleScope _style;
+    private string _snackText = "";
+    private long _snackUntil;
+    private const int SnackMs = 6000;
+
+    public override void PreDraw()
+    {
+        var cfg = Plugin.Config;
+        Theme.SetAccent(new Vector3(cfg.UiAccentR, cfg.UiAccentG, cfg.UiAccentB));
+        _style = Theme.Push(cfg.UiCompact);
+        base.PreDraw();
+    }
+
+    public override void PostDraw()
+    {
+        base.PostDraw();
+        _style.Dispose();
+        _style = default;
+    }
+
     public override void Draw()
     {
         var cfg = Plugin.Config;
         _dirty = false;
-        if (_baseline.Length == 0) _baseline = LookStore.Capture(cfg);
+        if (_baseline.IsNone) _baseline = LookStore.Snap(cfg);
 
-        DrawHeader(cfg);
-        var ed = BeginRegionEdit(cfg);
-        ImGui.Separator();
-        DrawPresets(ed);
-        ImGui.Spacing();
-
-        DrawFinder(ed);
-
-        if (_filter != FilterMode.None)
+        _rootPos = ImGui.GetWindowPos();
+        bool iconsOnly = cfg.UiRailIcons || ImGui.GetWindowWidth() < 680f;
+        float railW = iconsOnly ? 54f : 188f;
+        var origin = ImGui.GetCursorScreenPos();
+        float paneH = ImGui.GetContentRegionAvail().Y;
+        using (var rail = ImRaii.Child("##gps_rail", new Vector2(railW, -1f), false,
+                   ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+            if (rail) DrawRail(cfg, iconsOnly);
+        float divX = origin.X + railW + ImGui.GetStyle().ItemSpacing.X * 0.5f;
+        ImGui.GetWindowDrawList().AddLine(new Vector2(divX, origin.Y), new Vector2(divX, origin.Y + paneH),
+                                          Theme.U(Theme.S.OutlineVariant, 0.5f), 1f);
+        ImGui.SameLine();
+        using (var body = ImRaii.Child("##gps_body", new Vector2(-1f, -1f), false,
+                   ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
         {
-            DrawAllBodies(ed);
-        }
-        else
-        using (var bar = ImRaii.TabBar("##gps_tabs"))
-        {
-            if (bar)
+            if (body)
             {
-                DrawLooksTab(cfg);
-                DrawLookTab(ed);
-                DrawCameraTab(ed);
-                DrawLightTab(ed);
-                DrawSubjectTab(ed);
-                DrawBackgroundTab(ed);
-                DrawFxTab(ed);
-                DrawOverlaysTab(cfg);
-                DrawExportTab(cfg);
+                DrawTopBar(cfg);
+                var ed = BeginRegionEdit(cfg);
+                using (var page = ImRaii.Child("##gps_page", new Vector2(-1f, -1f)))
+                    if (page) DrawPage(cfg, ed);
+                EndRegionEdit(cfg);
+                DrawSnackbar();
             }
-        }
-
-        EndRegionEdit(cfg);
-
-        if (_status.Length > 0)
-        {
-            ImGui.Separator();
-            ImGui.TextWrapped(_status);
         }
 
         long nowMs = Environment.TickCount64;
@@ -188,127 +214,366 @@ public sealed class MainWindow : Window, IDisposable
         _dialogs.Draw();
     }
 
-    private void DrawHeader(PluginConfig cfg)
+    private void DrawPage(PluginConfig cfg, PluginConfig ed)
     {
-        var dl = ImGui.GetWindowDrawList();
-        var p = ImGui.GetCursorScreenPos();
-        const float r = 20f;
-        Logo.Draw(dl, new Vector2(p.X + r, p.Y + r + 2f), r);
-        ImGui.Dummy(new Vector2(r * 2 + 8f, r * 2 + 4f));
-        ImGui.SameLine();
-
-        ImGui.BeginGroup();
-        ImGui.SetWindowFontScale(1.35f);
-        ImGui.TextUnformatted("GPoseStudio");
-        ImGui.SetWindowFontScale(1.0f);
-        ImGui.TextDisabled("Live gpose grading");
-        ImGui.EndGroup();
-
-        string pill = _gate.IsActive ? "● GPOSE" : "○ idle";
-        var col = _gate.IsActive ? new Vector4(0.40f, 0.85f, 0.45f, 1f) : new Vector4(0.6f, 0.6f, 0.6f, 1f);
-        ImGui.SameLine();
-        float rightX = ImGui.GetContentRegionMax().X - ImGui.CalcTextSize(pill).X;
-        if (rightX > ImGui.GetCursorPosX()) ImGui.SetCursorPosX(rightX);
-        ImGui.TextColored(col, pill);
-
-        ImGui.Spacing();
-        var live = cfg.LivePreview;
-        if (ImGui.Checkbox("Live preview (apply over the game)", ref live))
+        if (_filter != FilterMode.None)
         {
-            cfg.LivePreview = live; _live.Enabled = live; _dirty = true;
+            if (_filter == FilterMode.Favorites && cfg.Pinned.Count == 0)
+                ImGui.TextDisabled("Nothing pinned yet. Right-click a group's title to pin it here.");
+            DrawAllBodies(ed);
+            return;
         }
-        ImGui.SameLine();
-        float btnX = ImGui.GetContentRegionMax().X - 268f;
-        if (btnX > ImGui.GetCursorPosX()) ImGui.SetCursorPosX(btnX);
-        bool canUndo = _undo.Count > 0 || _savePending, canRedo = _redo.Count > 0 && !_savePending;
-        using (ImRaii.Disabled(!canUndo))
-            if (ImGui.Button(canUndo ? $"Undo {_undo.Count}" : "Undo", new Vector2(76f, 0)) && canUndo) Undo(cfg);
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(canUndo
-                ? $"Step back one edit. {_undo.Count} available.\nA whole slider drag counts as one step."
-                : "Nothing to undo yet.");
-        ImGui.SameLine();
-        using (ImRaii.Disabled(!canRedo))
-            if (ImGui.Button(canRedo ? $"Redo {_redo.Count}" : "Redo", new Vector2(76f, 0)) && canRedo) Redo(cfg);
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(canRedo ? $"Step forward again. {_redo.Count} available." : "Nothing to redo.");
-        ImGui.SameLine();
-        if (_regionEdit >= 1 && _regionEdit <= PluginConfig.MaskCount)
+        var page = (Page)Math.Clamp(cfg.UiPage, 0, PageInfo.Length - 1);
+        if (page is not Page.Looks and not Page.Export) DrawActiveChips(cfg);
+        switch (page)
         {
-            int rm = _regionEdit - 1;
-            if (ImGui.Button($"Clear inside {(char)('A' + rm)}##rsin", new Vector2(96f, 0))) { cfg.SetMaskOverrides(rm, ""); _dirty = true; }
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Forget this mask\u2019s own settings; inside it follows the whole image again.");
+            case Page.Looks: LooksBody(cfg); break;
+            case Page.Color: DrawPresets(ed); LookBody(ed); break;
+            case Page.Camera: CameraBody(ed); break;
+            case Page.Light: LightBody(ed); break;
+            case Page.Subject: SubjectBody(ed); break;
+            case Page.Background: BackgroundBody(ed); break;
+            case Page.Effects: FxBody(ed); break;
+            case Page.Overlays: OverlaysBody(cfg); break;
+            case Page.Export: ExportBody(cfg); break;
+        }
+    }
+
+    private void DrawRail(PluginConfig cfg, bool iconsOnly)
+    {
+        var s = Theme.S;
+        float w = ImGui.GetContentRegionAvail().X;
+        var dl = ImGui.GetWindowDrawList();
+
+        var p = ImGui.GetCursorScreenPos();
+        const float r = 15f;
+        ImGui.InvisibleButton("##gps_brand", new Vector2(w, 40f));
+        DragWindow();
+        var logoC = iconsOnly ? new Vector2(p.X + w * 0.5f, p.Y + 20f) : new Vector2(p.X + r + 4f, p.Y + 20f);
+        Logo.Draw(dl, logoC, r);
+        bool inGpose = _gate.IsActive;
+        if (iconsOnly)
+            dl.AddCircleFilled(logoC + new Vector2(r * 0.8f, r * 0.8f), 4f, Theme.U(inGpose ? s.Success : s.Outline));
+        else
+        {
+            float tx = p.X + r * 2f + 12f;
+            dl.AddText(new Vector2(tx, p.Y + 4f), Theme.U(s.OnSurface), "GPose Studio");
+            string state = inGpose ? "in gpose" : "idle";
+            var stCol = inGpose ? s.Success : s.OnSurfaceVariant;
+            dl.AddCircleFilled(new Vector2(tx + 4f, p.Y + 28f), 3.5f, Theme.U(stCol));
+            dl.AddText(new Vector2(tx + 12f, p.Y + 20f), Theme.U(s.OnSurfaceVariant, 0.9f), $"v{PluginVersion}  ·  {state}");
+        }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(inGpose ? "In gpose: the preview is live." : "Not in gpose: the preview waits for it.");
+        ImGui.Dummy(new Vector2(0f, 4f));
+
+        if (!iconsOnly)
+        {
+            ImGui.PushItemWidth(w);
+            using (ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 999f))
+            {
+                var q = _search;
+                if (ImGui.InputTextWithHint("##find", "⌕  Search settings", ref q, 64)) _search = q;
+            }
+            ImGui.PopItemWidth();
         }
         else
         {
-            if (ImGui.Button("Reset look", new Vector2(96f, 0))) { PushUndo(cfg); cfg.ResetLook(keepPlaced: false); _dirty = true; }
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Everything back to defaults, element layers and captions included.\nUndo brings it back.");
+            RailIconAt(w);
+            if (Theme.IconButton("##railsearch", FontAwesomeIcon.Search, "Search settings", !string.IsNullOrWhiteSpace(_search), size: RailIcon))
+                ImGui.OpenPopup("##railsearchpop");
+        }
+        using (var pop = ImRaii.Popup("##railsearchpop"))
+        {
+            if (pop)
+            {
+                var q = _search;
+                ImGui.SetKeyboardFocusHere();
+                ImGui.PushItemWidth(240f);
+                if (ImGui.InputTextWithHint("##findpop", "Search settings", ref q, 64)) _search = q;
+                ImGui.PopItemWidth();
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(_search)) _filter = FilterMode.Search;
+        else if (_filter == FilterMode.Search) _filter = FilterMode.None;
+        ImGui.Dummy(new Vector2(0f, 4f));
+
+        float sp = ImGui.GetStyle().ItemSpacing.Y;
+        float footerH = iconsOnly ? 4f * (RailIcon + sp) + 6f : 2f * ImGui.GetFrameHeightWithSpacing() + 30f + sp + 6f;
+        float listH = Math.Max(36f, ImGui.GetContentRegionAvail().Y - footerH);
+        using (var list = ImRaii.Child("##gps_nav", new Vector2(-1f, listH), false, ImGuiWindowFlags.NoScrollbar))
+        {
+            if (list)
+            {
+                for (int i = 0; i < PageInfo.Length; i++)
+                {
+                    var (icon, name, sub) = PageInfo[i];
+                    bool sel = _filter == FilterMode.None && cfg.UiPage == i;
+                    if (Theme.NavItem("##nav" + i, icon, name, sel, iconsOnly, sub))
+                    {
+                        cfg.UiPage = i; _search = ""; _filter = FilterMode.None; _dirty = true;
+                    }
+                    if (i == 0) ImGui.Dummy(new Vector2(0f, 2f));
+                }
+                ImGui.Dummy(new Vector2(0f, 2f));
+                var sep = ImGui.GetCursorScreenPos();
+                ImGui.GetWindowDrawList().AddLine(sep + new Vector2(8f, 0f), sep + new Vector2(ImGui.GetContentRegionAvail().X - 8f, 0f), Theme.U(s.OutlineVariant, 0.6f));
+                ImGui.Dummy(new Vector2(0f, 4f));
+                bool fav = _filter == FilterMode.Favorites;
+                if (Theme.NavItem("##navfav", FontAwesomeIcon.Star, "Favorites", fav, iconsOnly,
+                                  "The groups you pinned. Right-click any group's title to pin it.", cfg.Pinned.Count > 0 && !fav))
+                {
+                    _search = "";
+                    _filter = fav ? FilterMode.None : FilterMode.Favorites;
+                }
+            }
         }
 
+        var live = cfg.LivePreview;
         var bypass = cfg.Bypass;
-        if (ImGui.Checkbox("Bypass — show the original (A/B compare)", ref bypass)) { cfg.Bypass = bypass; _dirty = true; }
-
-        ImGui.SameLine();
-        if (ImGui.Button("Refresh plate")) _live.RefreshPlate();
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip(
-            "Take a new picture from the game.\n\n" +
-            "The preview is a SNAPSHOT, not a live feed: it grabs one frame when you open\n" +
-            "it and then leaves it alone, so the image you are grading stops moving and\n" +
-            "costs nothing while you work. Pose with the preview closed, then open it, or\n" +
-            "press this, to see the new pose.\n\n" +
-            "Freeze and Hold frame are gone: there is no clock to stop any more, and the\n" +
-            "plate is held by default.");
-
-        ImGui.SameLine();
-
-        var clip = cfg.DebugShowClipping;
-
-        if (ImGui.Checkbox("Clipping", ref clip))
+        if (iconsOnly)
         {
-            cfg.DebugShowClipping = clip;
-            if (clip) { cfg.DebugShowGate = false; cfg.DebugShowDepth = false; cfg.DebugShowMatte = false; cfg.DebugShowMask = false; }
+            RailIconAt(w);
+            if (Theme.IconButton("##rail_live", FontAwesomeIcon.Eye, "Live preview: apply the look over the game", live, size: RailIcon)) { cfg.LivePreview = !live; _live.Enabled = cfg.LivePreview; _dirty = true; }
+            RailIconAt(w);
+            if (Theme.IconButton("##rail_cmp", FontAwesomeIcon.Columns, "Compare: show the original (A/B)", bypass, size: RailIcon)) { cfg.Bypass = !bypass; _dirty = true; }
+            RailIconAt(w);
+            if (Theme.IconButton("##rail_plate", FontAwesomeIcon.SyncAlt, RefreshTip, size: RailIcon)) _live.RefreshPlate();
+            RailIconAt(w);
+            if (Theme.IconButton("##rail_set", FontAwesomeIcon.Cog, "Window settings: accent colour, spacing, rail", size: RailIcon)) ImGui.OpenPopup("##gps_uiset");
+        }
+        else
+        {
+            FooterSwitch("Live preview", ref live, "Apply the look over the game.", v => { cfg.LivePreview = v; _live.Enabled = v; });
+            FooterSwitch("Compare", ref bypass, "Show the original, untouched (A/B compare).", v => cfg.Bypass = v);
+            if (Theme.IconButton("##rail_plate", FontAwesomeIcon.SyncAlt, RefreshTip)) _live.RefreshPlate();
+            ImGui.SameLine(0f, 4f);
+            if (Theme.IconButton("##rail_set", FontAwesomeIcon.Cog, "Window settings: accent colour, spacing, rail")) ImGui.OpenPopup("##gps_uiset");
+            ImGui.SameLine(0f, 4f);
+            if (Theme.IconButton("##rail_icons", FontAwesomeIcon.AngleDoubleLeft, "Fold the rail to icons")) { cfg.UiRailIcons = true; _dirty = true; }
+        }
+        DrawUiSettings(cfg);
+    }
+
+    private const float RailIcon = 34f;
+    private static void RailIconAt(float railW) => ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0f, (railW - RailIcon) * 0.5f));
+
+    private void FooterSwitch(string label, ref bool v, string tip, Action<bool> set)
+    {
+        float w = ImGui.GetContentRegionAvail().X;
+        var y = ImGui.GetCursorPosY();
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(tip);
+        ImGui.SameLine(w - 32f);
+        ImGui.SetCursorPosY(y);
+        if (Theme.Switch("##fs" + label, ref v, tip)) { set(v); _dirty = true; }
+    }
+
+    private const string RefreshTip =
+        "Take a new picture from the game.\n\n" +
+        "The preview is a snapshot, not a live feed: it grabs one frame when you open it and\n" +
+        "then leaves it alone, so the image you are grading stops moving and costs nothing\n" +
+        "while you work. Pose with the preview closed, then open it, or press this.";
+
+    private static readonly (string Name, Vector3 Rgb)[] Accents =
+    {
+        ("Violet", new(0.49f, 0.36f, 1.0f)), ("Blue", new(0.25f, 0.5f, 0.95f)), ("Teal", new(0.1f, 0.65f, 0.6f)),
+        ("Green", new(0.35f, 0.65f, 0.25f)), ("Gold", new(0.85f, 0.65f, 0.2f)), ("Rose", new(0.9f, 0.35f, 0.55f)),
+        ("Red", new(0.69f, 0.13f, 0.12f)), ("Slate", new(0.45f, 0.5f, 0.6f)),
+    };
+
+    private void DrawUiSettings(PluginConfig cfg)
+    {
+        using var pop = ImRaii.Popup("##gps_uiset");
+        if (!pop) return;
+        ImGui.TextUnformatted("Window");
+        ImGui.TextDisabled("Accent colour: the whole window's colours grow from it.");
+        for (int i = 0; i < Accents.Length; i++)
+        {
+            if (i > 0) ImGui.SameLine(0f, 4f);
+            var (n, c) = Accents[i];
+            if (ImGui.ColorButton(n + "##acc" + i, new Vector4(c, 1f), ImGuiColorEditFlags.NoTooltip, new Vector2(22f, 22f)))
+            { cfg.UiAccentR = c.X; cfg.UiAccentG = c.Y; cfg.UiAccentB = c.Z; _dirty = true; }
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(n);
+        }
+        var acc = new Vector3(cfg.UiAccentR, cfg.UiAccentG, cfg.UiAccentB);
+        if (ImGui.ColorEdit3("Your own##accent", ref acc, ImGuiColorEditFlags.NoInputs)) { cfg.UiAccentR = acc.X; cfg.UiAccentG = acc.Y; cfg.UiAccentB = acc.Z; _dirty = true; }
+        var compact = cfg.UiCompact;
+        if (ImGui.Checkbox("Tighter spacing", ref compact)) { cfg.UiCompact = compact; _dirty = true; }
+        var icons = cfg.UiRailIcons;
+        if (ImGui.Checkbox("Rail as icons only", ref icons)) { cfg.UiRailIcons = icons; _dirty = true; }
+        ImGui.TextDisabled("The rail folds to icons by itself when the window is narrow.");
+    }
+
+    private static string? _version;
+    private static string PluginVersion => _version ??= typeof(MainWindow).Assembly.GetName().Version is { } v ? $"{v.Major}.{v.Minor}.{v.Build}" : "?";
+
+    private Vector2 _rootPos;
+    private void DragWindow()
+    {
+        if (ImGui.IsItemActive() && ImGui.IsMouseDragging(ImGuiMouseButton.Left, 1f))
+        {
+            _rootPos += ImGui.GetIO().MouseDelta;
+            ImGui.SetWindowPos(WindowName, _rootPos);
+        }
+    }
+
+    private void DrawTopBar(PluginConfig cfg)
+    {
+        var s = Theme.S;
+        string title, sub;
+        if (_filter == FilterMode.Search) { title = "Search"; sub = $"Groups matching “{_search}”, from every page"; }
+        else if (_filter == FilterMode.Favorites) { title = "Favorites"; sub = "The groups you pinned, from every page"; }
+        else { var pi = PageInfo[Math.Clamp(cfg.UiPage, 0, PageInfo.Length - 1)]; title = pi.Name; sub = pi.Sub; }
+
+        bool canUndo = _undo.Count > 0 || _savePending, canRedo = _redo.Count > 0 && !_savePending;
+        bool inMask = _regionEdit >= 1 && _regionEdit <= PluginConfig.MaskCount;
+        const int nIcons = 6;
+        float iconsW = nIcons * 32f + ImGui.CalcTextSize(_undo.Count.ToString()).X + 6f;
+        float w = ImGui.GetContentRegionAvail().X;
+        var p = ImGui.GetCursorScreenPos();
+        float titleW = Math.Max(60f, w - iconsW - 8f);
+
+        ImGui.InvisibleButton("##gps_titledrag", new Vector2(titleW, 44f));
+        DragWindow();
+        var dl = ImGui.GetWindowDrawList();
+        ImGui.SetWindowFontScale(1.3f);
+        var titleSize = ImGui.CalcTextSize(title);
+        dl.AddText(ImGui.GetFont(), ImGui.GetFontSize(), p + new Vector2(2f, 2f), Theme.U(s.OnSurface), title);
+        ImGui.SetWindowFontScale(1f);
+        dl.PushClipRect(p, p + new Vector2(titleW, 44f), true);
+        dl.AddText(p + new Vector2(2f, titleSize.Y + 6f), Theme.U(s.OnSurfaceVariant, 0.85f), sub);
+        dl.PopClipRect();
+
+        string? undoBadge = canUndo ? _undo.Count.ToString() : null;
+        float rowY = p.Y + 6f;
+        float rowX = p.X + w - (nIcons * 30f + (nIcons - 1) * 2f + (undoBadge != null ? ImGui.CalcTextSize(undoBadge).X + 6f : 0f));
+        void Next(float width) { ImGui.SetCursorScreenPos(new Vector2(rowX, rowY)); rowX += width + 2f; }
+        Next(30f + (undoBadge != null ? ImGui.CalcTextSize(undoBadge).X + 6f : 0f));
+        if (Theme.IconButton("##undo", FontAwesomeIcon.UndoAlt, canUndo ? $"Step back one edit ({_undo.Count} available).\nA whole slider drag counts as one step." : "Nothing to undo yet.",
+                             enabled: canUndo, badge: undoBadge) && canUndo) Undo(cfg);
+        Next(30f);
+        if (Theme.IconButton("##redo", FontAwesomeIcon.RedoAlt, canRedo ? $"Step forward again ({_redo.Count} available)." : "Nothing to redo.", enabled: canRedo) && canRedo) Redo(cfg);
+        Next(30f);
+        var clip = cfg.DebugShowClipping;
+        if (Theme.IconButton("##clip", FontAwesomeIcon.ExclamationTriangle,
+                "Clipping: stripes where detail is being lost.\n  red   = highlights blown to white\n  blue  = shadows crushed to black\n\n" +
+                "A blown highlight and a merely bright one look the same on screen, so grade with\nthis on for a moment before you commit.", clip))
+        {
+            cfg.DebugShowClipping = !clip;
+            if (!clip) { cfg.DebugShowGate = false; cfg.DebugShowDepth = false; cfg.DebugShowMatte = false; cfg.DebugShowMask = false; cfg.DebugShowBlur = false; }
             _dirty = true;
         }
+        Next(30f);
+        if (Theme.IconButton("##blurcheck", FontAwesomeIcon.LowVision, BlurCheckTip, cfg.DebugShowBlur)) ToggleBlurCheck(cfg);
+        Next(30f);
+        if (inMask)
+        {
+            int rm = _regionEdit - 1;
+            if (Theme.IconButton("##rsin", FontAwesomeIcon.Eraser, $"Clear inside mask {(char)('A' + rm)}: forget its own settings, so inside it follows the whole image again."))
+            { cfg.SetMaskOverrides(rm, ""); _dirty = true; }
+        }
+        else if (Theme.IconButton("##reset", FontAwesomeIcon.TrashRestore, "Reset the look: everything back to its default and every group switched off,\nelement layers and captions included. Undo brings it back."))
+        {
+            PushUndo(cfg);
+            cfg.ResetLook(keepPlaced: false);
+            foreach (var (prop, _) in EnSwitches) prop.SetValue(cfg, false);
+            _dirty = true;
+        }
+        Next(30f);
+        if (Theme.IconButton("##close", FontAwesomeIcon.Times, "Close the window (the look stays on)")) IsOpen = false;
 
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip(
+        ImGui.SetCursorScreenPos(new Vector2(p.X, p.Y + 48f));
+        if (cfg.UiRailIcons && ImGui.GetWindowWidth() >= 680f)
+        {
+            if (Theme.Chip("Show the rail's names##unfold")) { cfg.UiRailIcons = false; _dirty = true; }
+            ImGui.SameLine();
+        }
+        ImGui.Dummy(new Vector2(0f, 2f));
+    }
 
-            "Stripes where detail is being lost.\n" +
+    private const string BlurCheckTip =
+        "Blur check: the preview heavily blurred, so only the big shapes are left.\n\n" +
+        "Your character should still stand out. Anything else that catches your eye,\n" +
+        "above all near the edges, will pull attention in the real picture too.\n" +
+        "Only a view: it never ends up in an export.";
 
-            "  red   = highlights blown to white\n" +
+    private void ToggleBlurCheck(PluginConfig cfg)
+    {
+        cfg.DebugShowBlur = !cfg.DebugShowBlur;
+        if (cfg.DebugShowBlur)
+        {
+            cfg.DebugShowGate = false; cfg.DebugShowDepth = false; cfg.DebugShowClipping = false; cfg.DebugShowMatte = false; cfg.DebugShowMask = false;
+            if (!cfg.LivePreview) { cfg.LivePreview = true; _live.Enabled = true; }
+        }
+        _dirty = true;
+    }
 
-            "  blue  = shadows crushed to black\n\n" +
+    private void DrawActiveChips(PluginConfig cfg)
+    {
+        var on = EnabledGroups(cfg);
+        if (on.Count == 0) return;
+        ImGui.TextDisabled($"On ({on.Count})");
+        float avail = ImGui.GetContentRegionAvail().X;
+        for (int i = 0; i < on.Count; i++)
+        {
+            ImGui.SameLine(0f, 4f);
+            if (ImGui.GetCursorPosX() + ImGui.CalcTextSize(on[i].Label).X + 24f > avail) ImGui.NewLine();
+            if (Theme.Chip(on[i].Label + "##on" + i, false, "Find this group")) _search = on[i].Label;
+        }
+        ImGui.Dummy(new Vector2(0f, 4f));
+    }
 
-            "A blown highlight and a merely bright one look the same on screen, so grade with\nthis on for a moment before you commit.");
+    private void DrawSnackbar()
+    {
+        long now = Environment.TickCount64;
+        if (_status.Length > 0 && _status != _snackText)
+        {
+            _snackText = _status;
+            _snackUntil = _status.EndsWith("…", StringComparison.Ordinal) ? long.MaxValue : now + SnackMs;
+        }
+        if (_snackText.Length == 0) return;
+        if (now > _snackUntil) { if (_status == _snackText) _status = ""; _snackText = ""; return; }
+
+        var s = Theme.S;
+        var wp = ImGui.GetWindowPos();
+        var ws = ImGui.GetWindowSize();
+        float maxW = Math.Min(ws.X - 24f, 520f);
+        var text = _snackText;
+        var ts = ImGui.CalcTextSize(text, false, maxW - 50f);
+        var size = new Vector2(Math.Min(ts.X + 50f, maxW), ts.Y + 16f);
+        var pos = new Vector2(wp.X + (ws.X - size.X) * 0.5f, wp.Y + ws.Y - size.Y - 10f);
+        ImGui.SetCursorScreenPos(pos);
+        using var snack = ImRaii.Child("##gps_snack", size, false, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+        if (!snack) return;
+        var dl = ImGui.GetWindowDrawList();
+        dl.AddRectFilled(pos, pos + size, Theme.U(s.SurfaceHighest), 8f);
+        dl.AddRect(pos, pos + size, Theme.U(s.OutlineVariant, 0.6f), 8f);
+        dl.AddText(ImGui.GetFont(), ImGui.GetFontSize(), pos + new Vector2(12f, 8f), Theme.U(s.OnSurface), text, maxW - 50f);
+        ImGui.SetCursorScreenPos(new Vector2(pos.X + size.X - 30f, pos.Y + (size.Y - 22f) * 0.5f));
+        if (Theme.IconButton("##snackx", FontAwesomeIcon.Times, "Dismiss", size: 22f)) { _snackUntil = 0; }
     }
 
     private void DrawPresets(PluginConfig cfg)
     {
-        ImGui.TextDisabled("Presets");
-        ImGui.SameLine();
-        void Preset(string name, Action<PluginConfig> apply)
+        void Preset(string name, string tip, Action<PluginConfig> apply)
         {
-            if (ImGui.SmallButton(name))
+            if (Theme.Chip(name + "##preset", false, tip))
             {
                 if (_edMask >= 0) MaskRegions.ResetOverridable(cfg); else cfg.ResetLook();
                 apply(cfg);
                 _dirty = true;
             }
-            ImGui.SameLine();
+            ImGui.SameLine(0f, 4f);
         }
-        Preset("Neutral", _ => { });
-        Preset("Cinematic", c => { c.Contrast = 0.15f; c.Saturation = -0.08f; c.Lift = 0.04f; c.Gain = 0.05f; c.Temperature = 0.05f; c.Tint = -0.03f; c.Vignette = 0.32f; c.Letterbox = 0.5f; });
-        Preset("Warm Film", c => { c.Temperature = 0.12f; c.Exposure = 0.08f; c.Contrast = 0.10f; c.Saturation = 0.10f; c.Lift = 0.05f; c.Grain = 0.30f; c.Vignette = 0.25f; });
-        Preset("Noir", c => { c.Saturation = -1f; c.Contrast = 0.28f; c.Gamma = -0.05f; c.Sharpen = 0.20f; c.Grain = 0.35f; c.Vignette = 0.42f; });
-        Preset("Dreamy", c => { c.Exposure = 0.18f; c.Contrast = -0.08f; c.Lift = 0.12f; c.Gain = 0.08f; c.Vibrance = 0.25f; c.Temperature = 0.04f; c.Vignette = 0.20f; });
+        Preset("Neutral", "Back to a clean grade.", _ => { });
+        Preset("Cinematic", "Contrast, cooled shadows, a soft vignette and bars.", c => { c.Contrast = 0.15f; c.Saturation = -0.08f; c.Lift = 0.04f; c.Gain = 0.05f; c.Temperature = 0.05f; c.Tint = -0.03f; c.Vignette = 0.32f; c.Letterbox = 0.5f; });
+        Preset("Warm film", "Warm, lifted, grainy.", c => { c.Temperature = 0.12f; c.Exposure = 0.08f; c.Contrast = 0.10f; c.Saturation = 0.10f; c.Lift = 0.05f; c.Grain = 0.30f; c.Vignette = 0.25f; });
+        Preset("Noir", "Black and white, hard and grainy.", c => { c.Saturation = -1f; c.Contrast = 0.28f; c.Gamma = -0.05f; c.Sharpen = 0.20f; c.Grain = 0.35f; c.Vignette = 0.42f; });
+        Preset("Dreamy", "Bright, soft and lifted.", c => { c.Exposure = 0.18f; c.Contrast = -0.08f; c.Lift = 0.12f; c.Gain = 0.08f; c.Vibrance = 0.25f; c.Temperature = 0.04f; c.Vignette = 0.20f; });
         ImGui.NewLine();
         ImGui.TextDisabled("Tip: right-click any slider or swatch to reset just that one.");
-    }
-
-    private void DrawLookTab(PluginConfig cfg)
-    {
-        using var tab = ImRaii.TabItem("Color");
-        if (!tab) return;
-        LookBody(cfg);
+        ImGui.Dummy(new Vector2(0f, 2f));
     }
 
     private void LookBody(PluginConfig cfg)
@@ -377,12 +642,138 @@ public sealed class MainWindow : Window, IDisposable
         }
     }
 
+    private GradeSuggest.Analysis? _an;
+    private List<GradeSuggest.Suggestion>? _sugg;
+    private int _suggOn = -1;
+    private float _suggStrength = 1f;
+    private LookStore.Snapshot _suggBase = LookStore.Snapshot.None, _suggResult = LookStore.Snapshot.None;
+    private bool _analysing;
+
+    private void DrawSuggest(PluginConfig cfg)
+    {
+        using var card = Theme.BeginCard("##suggest");
+        Theme.SectionLabel("Suggest a grade");
+        ImGui.TextDisabled("Reads the shot -- where your character is, their colours and the scene's, how bright\nand contrasty it is, any colour cast -- and offers grades built from it. Undo takes any back.");
+        if (ImGui.Button((_an == null ? "Read the shot" : "Read it again") + "##suggread") && !_analysing)
+        {
+            _analysing = true;
+            _live.AnalyseShot(cfg, (a, err) =>
+            {
+                _analysing = false;
+                if (a == null) { _status = err; return; }
+                _an = a; _sugg = GradeSuggest.Build(a); _suggOn = -1;
+                _suggBase = LookStore.Snapshot.None;
+            });
+        }
+        if (_analysing) { ImGui.SameLine(); ImGui.TextDisabled("Reading\u2026"); }
+        if (_an == null || _sugg == null) return;
+        var an = _an;
+
+        SwatchRow(an.HasDepth ? "Character" : "Middle", an.Character, an.HasDepth ? "Your character, found by depth." : "No depth here: the middle of the frame stands in for the character.");
+        SwatchRow("Scene", an.Scene, "The whole picture.");
+        ImGui.TextUnformatted("Key colour"); ImGui.SameLine(LabelColumn());
+        ImGui.ColorButton("##suggkey", new Vector4(an.Key, 1f), ImGuiColorEditFlags.NoTooltip, new Vector2(22f, 22f));
+        ImGui.SameLine();
+        ImGui.TextDisabled(an.KeyFromCharacter ? "the character's own colour (click a swatch to change it)" : "the scene's (the character is mostly neutral); click a swatch to change it");
+
+        string Exposure() => an.P50 < 0.25f ? "dark" : an.P50 > 0.65f ? "bright" : "balanced";
+        string Contrast() { float r = an.P99 - an.P01; return r < 0.6f ? "flat" : r > 0.92f ? "punchy" : "moderate"; }
+        string Cast() => an.CastStrength < 0.025f ? "neutral" : "leans " + HueName(an.Cast);
+        float stand = an.SubjectLuma - an.SceneLuma;
+        string Stand() => MathF.Abs(stand) < 0.06f ? "blends in by light" : stand > 0 ? "lighter than the scene" : "darker than the scene";
+        ImGui.TextDisabled($"Exposure {Exposure()} \u00b7 contrast {Contrast()} \u00b7 greys {Cast()} \u00b7 character {Stand()}");
+        ImGui.Dummy(new Vector2(0f, 4f));
+
+        for (int i = 0; i < _sugg.Count; i++)
+        {
+            var sg = _sugg[i];
+            bool on = _suggOn == i;
+            var p = ImGui.GetCursorScreenPos();
+            var dl = ImGui.GetWindowDrawList();
+            dl.AddRectFilledMultiColor(p + new Vector2(0f, 3f), p + new Vector2(56f, 31f),
+                Theme.U(new Vector4(sg.Shadow, 1f)), Theme.U(new Vector4(sg.Highlight, 1f)), Theme.U(new Vector4(sg.Highlight, 1f)), Theme.U(new Vector4(sg.Shadow, 1f)));
+            if (on) dl.AddRect(p + new Vector2(-2f, 1f), p + new Vector2(58f, 33f), Theme.U(Theme.S.Primary), 4f, ImDrawFlags.None, 2f);
+            ImGui.Dummy(new Vector2(62f, 34f));
+            ImGui.SameLine();
+            ImGui.BeginGroup();
+            using (ImRaii.PushColor(ImGuiCol.Text, on ? Theme.S.Primary : Theme.S.OnSurface)) ImGui.TextUnformatted(sg.Name);
+            float wrap = ImGui.GetContentRegionAvail().X - 96f;
+            ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + Math.Max(wrap, 120f));
+            ImGui.TextDisabled(sg.Description);
+            ImGui.PopTextWrapPos();
+            ImGui.EndGroup();
+            ImGui.SameLine(ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X - 84f);
+            if (on)
+            {
+                if (ImGui.Button("Take off##sg" + i, new Vector2(84f, 0f))) TakeSuggestionOff(cfg);
+            }
+            else if (ImGui.Button("Use##sg" + i, new Vector2(84f, 0f))) UseSuggestion(cfg, i);
+            ImGui.Dummy(new Vector2(0f, 2f));
+        }
+        if (_suggOn >= 0)
+        {
+            float k = Knob("Strength##sugg", _suggStrength, 0f, 1.5f, 1f, "How much of the suggestion: 1 as suggested, less to hint at it, more to push it.");
+            if (MathF.Abs(k - _suggStrength) > 1e-4f) { _suggStrength = k; UseSuggestion(cfg, _suggOn, again: true); }
+        }
+    }
+
+    private void SwatchRow(string label, List<GradeSuggest.Swatch> sw, string tip)
+    {
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(tip);
+        ImGui.SameLine(LabelColumn());
+        for (int i = 0; i < sw.Count; i++)
+        {
+            if (i > 0) ImGui.SameLine(0f, 4f);
+            var s = sw[i];
+            if (ImGui.ColorButton($"##sw{label}{i}", new Vector4(s.Rgb, 1f), ImGuiColorEditFlags.NoTooltip, new Vector2(30f, 22f)) && _an != null)
+            {
+                _an.Key = s.Rgb; _an.KeyFromCharacter = label != "Scene";
+                _sugg = GradeSuggest.Build(_an);
+                if (_suggOn >= 0) UseSuggestion(Plugin.Config, _suggOn, again: true);
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip($"{s.Share * 100f:0}% of the {(label == "Scene" ? "picture" : "character")}{(s.Skin ? ", skin" : "")}\nClick: build the grades on this colour.");
+        }
+    }
+
+    private void UseSuggestion(PluginConfig cfg, int i, bool again = false)
+    {
+        if (_sugg == null || i < 0 || i >= _sugg.Count) return;
+        bool untouched = !_suggBase.IsNone && !_suggResult.IsNone && LookStore.Snap(cfg).SameAs(_suggResult);
+        if (untouched) LookStore.Restore(_suggBase, cfg);
+        else
+        {
+            if (!again) PushUndo(cfg);
+            _suggBase = LookStore.Snap(cfg);
+        }
+        GradeSuggest.Apply(cfg, _sugg[i], _suggStrength);
+        _suggResult = LookStore.Snap(cfg);
+        _suggOn = i;
+        _dirty = true;
+        if (!again) _status = $"{_sugg[i].Name} grade on. Use another to swap it, or Take off.";
+    }
+
+    private void TakeSuggestionOff(PluginConfig cfg)
+    {
+        if (!_suggBase.IsNone && LookStore.Snap(cfg).SameAs(_suggResult)) LookStore.Restore(_suggBase, cfg);
+        else _status = "Changed since it went on: use Undo to step back past it.";
+        _suggOn = -1; _suggBase = LookStore.Snapshot.None; _suggResult = LookStore.Snapshot.None;
+        _dirty = true;
+    }
+
+    private static string HueName(Vector3 rgb)
+    {
+        var l = GradeSuggest.Oklab(rgb);
+        float h = MathF.Atan2(l.Z, l.Y) * 180f / MathF.PI;
+        if (h < 0) h += 360f;
+        return h < 20 ? "magenta-red" : h < 45 ? "red" : h < 75 ? "orange" : h < 110 ? "yellow" : h < 160 ? "green" : h < 210 ? "teal" : h < 280 ? "blue" : h < 330 ? "purple" : "magenta";
+    }
+
     private void DrawGradeGroups(PluginConfig cfg)
     {
-        if (ImGui.Button("Suggest grade from character"))
-            _live.SuggestGrade(Plugin.Config, r => _status = r);
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Samples your character's dominant color and fills the grade-color\neffects with a matching dominant/complement palette (enables Color balance).");
+        DrawSuggest(Plugin.Config);
 
         ImGui.Spacing();
         cfg.Dehaze = Knob("Dehaze", cfg.Dehaze, 0f, 1f, Defaults.Dehaze, "Punch up contrast + color (cuts through haze).");
@@ -495,14 +886,444 @@ public sealed class MainWindow : Window, IDisposable
             cfg.GmMidR = gm.X; cfg.GmMidG = gm.Y; cfg.GmMidB = gm.Z;
             var gh = ColorPick("Light tone", new Vector3(cfg.GmHighR, cfg.GmHighG, cfg.GmHighB), new Vector3(Defaults.GmHighR, Defaults.GmHighG, Defaults.GmHighB));
             cfg.GmHighR = gh.X; cfg.GmHighG = gh.Y; cfg.GmHighB = gh.Z;
+            DrawGradientChoice(cfg);
+        }
+
+        DrawColorTools(cfg);
+    }
+
+    private int _curveChan;
+    private int _curveDrag = -1;
+    private List<string>? _lutFound, _acvFound, _blwFound;
+    private List<(string Name, float[] Stops, float[] Alpha)>? _grdFound;
+    private string _gradFilter = "";
+    private string _lutStatus = "";
+    private bool _lutBusy;
+
+    private static readonly (string Name, float[] Pts)[] CurveBuiltins =
+    {
+        ("Linear", new[] { 0f, 0f, 1f, 1f }),
+        ("Gentle S", new[] { 0f, 0f, 0.25f, 0.21f, 0.75f, 0.80f, 1f, 1f }),
+        ("Strong S", new[] { 0f, 0f, 0.25f, 0.15f, 0.75f, 0.86f, 1f, 1f }),
+        ("Matte (lifted blacks)", new[] { 0f, 0.08f, 0.3f, 0.3f, 1f, 0.97f }),
+        ("Faded film", new[] { 0f, 0.12f, 0.5f, 0.5f, 1f, 0.9f }),
+        ("Brighten mids", new[] { 0f, 0f, 0.45f, 0.56f, 1f, 1f }),
+    };
+
+    private void DrawColorTools(PluginConfig cfg)
+    {
+        using (var grp = GroupEn("Levels", cfg.EnLevels && cfg.LvAmount > 0f, cfg.EnLevels, v => cfg.EnLevels = v,
+                                 zoneGet: () => cfg.ZoneLevels, zoneSet: v => cfg.ZoneLevels = v))
+        if (grp.Show)
+        {
+            ImGui.TextDisabled("Where black and white sit, and how bright the middle is: the first thing a\nflat or murky shot needs.");
+            ImGui.PushItemWidth(260f);
+            if (ImGui.BeginCombo("##lvpreset", "Presets\u2026"))
+            {
+                void P(string n, float ib, float iw, float g, float ob, float ow)
+                {
+                    if (!ImGui.Selectable(n + "##lv")) return;
+                    cfg.LvInBlack = ib; cfg.LvInWhite = iw; cfg.LvGamma = g; cfg.LvOutBlack = ob; cfg.LvOutWhite = ow; cfg.EnLevels = true; _dirty = true;
+                }
+                P("Reset", 0f, 1f, 1f, 0f, 1f);
+                P("More contrast", 0.06f, 0.94f, 1f, 0f, 1f);
+                P("Brighter middle", 0f, 1f, 1.35f, 0f, 1f);
+                P("Darker middle", 0f, 1f, 0.75f, 0f, 1f);
+                P("Faded (lifted blacks)", 0f, 1f, 1f, 0.08f, 0.96f);
+                P("Crushed shadows", 0.12f, 1f, 1f, 0f, 1f);
+                P("Soft print", 0.02f, 1f, 1.1f, 0.05f, 0.92f);
+                ImGui.EndCombo();
+            }
+            ImGui.PopItemWidth();
+            DrawLevelsBar(cfg);
+            cfg.LvInBlack = Knob("Input black", cfg.LvInBlack, 0f, 0.9f, Defaults.LvInBlack, "Everything this dark or darker becomes black.", "%.3f");
+            cfg.LvInWhite = Knob("Input white", cfg.LvInWhite, 0.1f, 1f, Defaults.LvInWhite, "Everything this bright or brighter becomes white.", "%.3f");
+            cfg.LvGamma = Knob("Middle", cfg.LvGamma, 0.2f, 3f, Defaults.LvGamma, "Above 1 brightens the middle tones, below darkens them; black and white stay.");
+            cfg.LvOutBlack = Knob("Output black", cfg.LvOutBlack, 0f, 0.5f, Defaults.LvOutBlack, "How dark black is allowed to be: raise it for a faded, matte print.", "%.3f");
+            cfg.LvOutWhite = Knob("Output white", cfg.LvOutWhite, 0.5f, 1f, Defaults.LvOutWhite, "How bright white is allowed to be.", "%.3f");
+            cfg.LvAmount = Knob("Strength##lv", cfg.LvAmount, 0f, 1f, Defaults.LvAmount, "How much of it applies.");
+        }
+
+        using (var grp = GroupEn("Colour decision (CDL)", cfg.EnCdl && cfg.CdlAmount > 0f, cfg.EnCdl, v => cfg.EnCdl = v,
+                                 zoneGet: () => cfg.ZoneCdl, zoneSet: v => cfg.ZoneCdl = v))
+        if (grp.Show)
+        {
+            ImGui.TextDisabled("The ten numbers colourists pass between programs: slope (gain), offset\n(lift) and power (gamma) for each of red, green and blue, then saturation.");
+            ImGui.PushItemWidth(260f);
+            if (ImGui.BeginCombo("##cdlpreset", "Presets\u2026"))
+            {
+                void P(string n, float[] s, float[] o, float[] pw, float sat)
+                {
+                    if (!ImGui.Selectable(n + "##cdl")) return;
+                    cfg.CdlSlopeR = s[0]; cfg.CdlSlopeG = s[1]; cfg.CdlSlopeB = s[2];
+                    cfg.CdlOffR = o[0]; cfg.CdlOffG = o[1]; cfg.CdlOffB = o[2];
+                    cfg.CdlPowR = pw[0]; cfg.CdlPowG = pw[1]; cfg.CdlPowB = pw[2]; cfg.CdlSat = sat; cfg.EnCdl = true; _dirty = true;
+                }
+                P("Neutral", new[] { 1f, 1f, 1f }, new[] { 0f, 0f, 0f }, new[] { 1f, 1f, 1f }, 1f);
+                P("Warm", new[] { 1.08f, 1.0f, 0.9f }, new[] { 0.01f, 0f, -0.01f }, new[] { 1f, 1f, 1.04f }, 1.05f);
+                P("Cool", new[] { 0.92f, 1.0f, 1.08f }, new[] { -0.01f, 0f, 0.02f }, new[] { 1.04f, 1f, 0.97f }, 0.95f);
+                P("Teal shadows, warm highlights", new[] { 1.1f, 1.0f, 0.92f }, new[] { -0.02f, 0.01f, 0.04f }, new[] { 1f, 1f, 1f }, 1.05f);
+                P("Bleach bypass", new[] { 1.1f, 1.1f, 1.1f }, new[] { -0.03f, -0.03f, -0.03f }, new[] { 1.15f, 1.15f, 1.15f }, 0.45f);
+                P("Night", new[] { 0.75f, 0.85f, 1.05f }, new[] { -0.02f, -0.01f, 0.01f }, new[] { 1.2f, 1.15f, 1.05f }, 0.7f);
+                P("Golden hour", new[] { 1.15f, 1.02f, 0.85f }, new[] { 0.02f, 0.01f, -0.02f }, new[] { 0.95f, 1f, 1.08f }, 1.1f);
+                ImGui.EndCombo();
+            }
+            ImGui.PopItemWidth();
+            var sl = ColorTriple("Slope", new Vector3(cfg.CdlSlopeR, cfg.CdlSlopeG, cfg.CdlSlopeB), 0f, 2f, 1f, "Multiplies each channel: a gain. Above 1 brighter.");
+            cfg.CdlSlopeR = sl.X; cfg.CdlSlopeG = sl.Y; cfg.CdlSlopeB = sl.Z;
+            var of = ColorTriple("Offset", new Vector3(cfg.CdlOffR, cfg.CdlOffG, cfg.CdlOffB), -0.3f, 0.3f, 0f, "Adds to each channel: lifts or sinks the shadows most.");
+            cfg.CdlOffR = of.X; cfg.CdlOffG = of.Y; cfg.CdlOffB = of.Z;
+            var pw = ColorTriple("Power", new Vector3(cfg.CdlPowR, cfg.CdlPowG, cfg.CdlPowB), 0.2f, 3f, 1f, "Bends each channel's middle: above 1 darker mids, below brighter.");
+            cfg.CdlPowR = pw.X; cfg.CdlPowG = pw.Y; cfg.CdlPowB = pw.Z;
+            cfg.CdlSat = Knob("Saturation##cdl", cfg.CdlSat, 0f, 2f, Defaults.CdlSat, "After the three: 0 grey, 1 as it is, 2 doubled.");
+            cfg.CdlAmount = Knob("Strength##cdl", cfg.CdlAmount, 0f, 1f, Defaults.CdlAmount, "How much of it applies.");
+            if (ImGui.SmallButton("Copy as text##cdlcopy"))
+                ImGui.SetClipboardText(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                    $"({cfg.CdlSlopeR:0.####} {cfg.CdlSlopeG:0.####} {cfg.CdlSlopeB:0.####})({cfg.CdlOffR:0.####} {cfg.CdlOffG:0.####} {cfg.CdlOffB:0.####})({cfg.CdlPowR:0.####} {cfg.CdlPowG:0.####} {cfg.CdlPowB:0.####}) sat {cfg.CdlSat:0.####}"));
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Slope, offset and power as a colourist writes them, to paste into a grading program.");
+        }
+
+        using (var grp = GroupEn("Curves", cfg.EnCurves && cfg.CurvesAmount > 0f, cfg.EnCurves, v => cfg.EnCurves = v,
+                                 zoneGet: () => cfg.ZoneCurves, zoneSet: v => cfg.ZoneCurves = v))
+        if (grp.Show)
+        {
+            ImGui.TextDisabled("Photoshop's curves: a master curve and one per channel. Click to add a\npoint, drag to move it, right-click to remove it.");
+            _acvFound ??= GradePresets.PhotoshopPresetFiles(System.IO.Path.Combine("Presets", "Curves"), ".acv").ToList();
+            ImGui.PushItemWidth(260f);
+            if (ImGui.BeginCombo("##curvepreset", "Presets\u2026"))
+            {
+                foreach (var b in CurveBuiltins)
+                    if (ImGui.Selectable(b.Name + "##cb"))
+                    {
+                        cfg.CurveRgb = (float[])b.Pts.Clone(); cfg.CurveR = new[] { 0f, 0f, 1f, 1f };
+                        cfg.CurveG = new[] { 0f, 0f, 1f, 1f }; cfg.CurveB = new[] { 0f, 0f, 1f, 1f }; _dirty = true;
+                    }
+                if (_acvFound.Count > 0) { ImGui.Separator(); ImGui.TextDisabled("From your Photoshop"); }
+                foreach (var f in _acvFound)
+                    if (ImGui.Selectable(System.IO.Path.GetFileNameWithoutExtension(f) + "##acv" + f))
+                    {
+                        try
+                        {
+                            var c = GradePresets.ReadAcv(System.IO.File.ReadAllBytes(f));
+                            float[] Id() => new[] { 0f, 0f, 1f, 1f };
+                            cfg.CurveRgb = c.Count > 0 ? c[0] : Id(); cfg.CurveR = c.Count > 1 ? c[1] : Id();
+                            cfg.CurveG = c.Count > 2 ? c[2] : Id(); cfg.CurveB = c.Count > 3 ? c[3] : Id();
+                            _dirty = true;
+                        }
+                        catch { }
+                    }
+                ImGui.EndCombo();
+            }
+            ImGui.PopItemWidth();
+            ImGui.SameLine();
+            if (ImGui.SmallButton("Reset all##curves"))
+            {
+                cfg.CurveRgb = new[] { 0f, 0f, 1f, 1f }; cfg.CurveR = new[] { 0f, 0f, 1f, 1f };
+                cfg.CurveG = new[] { 0f, 0f, 1f, 1f }; cfg.CurveB = new[] { 0f, 0f, 1f, 1f }; _dirty = true;
+            }
+            string[] chans = { "RGB", "Red", "Green", "Blue" };
+            for (int k = 0; k < 4; k++)
+            {
+                if (k > 0) ImGui.SameLine();
+                if (ImGui.RadioButton(chans[k] + "##cch", _curveChan == k)) _curveChan = k;
+            }
+            var pts = _curveChan switch { 1 => cfg.CurveR, 2 => cfg.CurveG, 3 => cfg.CurveB, _ => cfg.CurveRgb };
+            var np = CurveEditor(pts, _curveChan);
+            if (np != null)
+            {
+                switch (_curveChan) { case 1: cfg.CurveR = np; break; case 2: cfg.CurveG = np; break; case 3: cfg.CurveB = np; break; default: cfg.CurveRgb = np; break; }
+                _dirty = true;
+            }
+            cfg.CurvesAmount = Knob("Amount##curves", cfg.CurvesAmount, 0f, 1f, Defaults.CurvesAmount, "How much of the curves to apply.");
+        }
+
+        using (var grp = GroupEn("Black & white", cfg.EnBw && cfg.BwAmount > 0f, cfg.EnBw, v => cfg.EnBw = v,
+                                 zoneGet: () => cfg.ZoneBw, zoneSet: v => cfg.ZoneBw = v))
+        if (grp.Show)
+        {
+            ImGui.TextDisabled("Photoshop's black & white: how light each colour turns. Reds high and\nblues low is a red filter: skin glows, skies go dark.");
+            _blwFound ??= GradePresets.PhotoshopPresetFiles(System.IO.Path.Combine("Presets", "Black and White"), ".blw").ToList();
+            ImGui.PushItemWidth(260f);
+            if (ImGui.BeginCombo("##bwpreset", "Presets\u2026"))
+            {
+                if (ImGui.Selectable("Default##bw")) SetBw(cfg, new[] { 0.4f, 0.6f, 0.4f, 0.6f, 0.2f, 0.8f });
+                foreach (var f in _blwFound)
+                    if (ImGui.Selectable(System.IO.Path.GetFileNameWithoutExtension(f) + "##blw" + f))
+                    {
+                        try
+                        {
+                            var (w, tint) = GradePresets.ReadBlw(System.IO.File.ReadAllBytes(f));
+                            SetBw(cfg, w);
+                            if (tint != null) { cfg.BwTintR = tint[0]; cfg.BwTintG = tint[1]; cfg.BwTintB = tint[2]; cfg.BwTint = 1f; }
+                        }
+                        catch { }
+                    }
+                ImGui.EndCombo();
+            }
+            ImGui.PopItemWidth();
+            cfg.BwAmount = Knob("Amount##bw", cfg.BwAmount, 0f, 1f, Defaults.BwAmount, "How far to black and white.");
+            cfg.BwReds = Knob("Reds", cfg.BwReds, -2f, 3f, Defaults.BwReds, "How light reds turn.");
+            cfg.BwYellows = Knob("Yellows", cfg.BwYellows, -2f, 3f, Defaults.BwYellows, "How light yellows turn.");
+            cfg.BwGreens = Knob("Greens", cfg.BwGreens, -2f, 3f, Defaults.BwGreens, "How light greens turn.");
+            cfg.BwCyans = Knob("Cyans", cfg.BwCyans, -2f, 3f, Defaults.BwCyans, "How light cyans turn.");
+            cfg.BwBlues = Knob("Blues", cfg.BwBlues, -2f, 3f, Defaults.BwBlues, "How light blues turn.");
+            cfg.BwMagentas = Knob("Magentas", cfg.BwMagentas, -2f, 3f, Defaults.BwMagentas, "How light magentas turn.");
+            cfg.BwTint = Knob("Tint", cfg.BwTint, 0f, 1f, Defaults.BwTint, "Colours the black and white, keeping its tones: sepia, cyanotype, selenium.");
+            if (cfg.BwTint > 0f)
+            {
+                var t = ColorPick("  Tint colour", new Vector3(cfg.BwTintR, cfg.BwTintG, cfg.BwTintB), new Vector3(Defaults.BwTintR, Defaults.BwTintG, Defaults.BwTintB));
+                cfg.BwTintR = t.X; cfg.BwTintG = t.Y; cfg.BwTintB = t.Z;
+            }
+        }
+
+        using (var grp = GroupEn("Gradient overlay", cfg.EnGradOver && cfg.GradOverAmount > 0f, cfg.EnGradOver, v => cfg.EnGradOver = v,
+                                 zoneGet: () => cfg.ZoneGradOver, zoneSet: v => cfg.ZoneGradOver = v, maskOnly: true))
+        if (grp.Show)
+        {
+            ImGui.TextDisabled("A gradient laid over the picture through a blend mode: a graduated filter\nthat darkens a bright sky, a sunset wash, a coloured vignette.");
+            ImGui.TextUnformatted("Gradient"); ImGui.SameLine(110f);
+            DrawGradientBar(cfg.GradOverStops, 160f, 18f, cfg.GradOverAlpha);
+            ImGui.SameLine();
+            if (ImGui.BeginCombo("##gopick", cfg.GradOverName.Length > 0 ? cfg.GradOverName : "Choose\u2026", ImGuiComboFlags.HeightLarge))
+            {
+                foreach (var b in GradOverBuiltins)
+                {
+                    DrawGradientBar(b.Stops, 90f, 14f, b.Alpha); ImGui.SameLine();
+                    if (ImGui.Selectable(b.Name + "##gob" + b.Name, b.Name == cfg.GradOverName))
+                    {
+                        cfg.GradOverStops = (float[])b.Stops.Clone(); cfg.GradOverAlpha = (float[])b.Alpha.Clone(); cfg.GradOverName = b.Name;
+                        cfg.GradOverBlend = b.Blend; cfg.EnGradOver = true; _dirty = true;
+                    }
+                }
+                ImGui.Separator();
+                LoadPhotoshopGradients();
+                ImGui.InputTextWithHint("##gofind", "Search Photoshop's gradients", ref _gradFilter, 48);
+                foreach (var g in _grdFound!)
+                {
+                    if (_gradFilter.Length > 0 && !g.Name.Contains(_gradFilter, StringComparison.OrdinalIgnoreCase)) continue;
+                    DrawGradientBar(g.Stops, 90f, 14f, g.Alpha); ImGui.SameLine();
+                    if (ImGui.Selectable(g.Name + "##gog" + g.Name, g.Name == cfg.GradOverName))
+                    {
+                        cfg.GradOverStops = (float[])g.Stops.Clone(); cfg.GradOverAlpha = (float[])g.Alpha.Clone(); cfg.GradOverName = g.Name;
+                        cfg.EnGradOver = true; _dirty = true;
+                    }
+                }
+                ImGui.EndCombo();
+            }
+            int gt = cfg.GradOverType;
+            if (ImGui.RadioButton("Linear##go", gt == 0)) { cfg.GradOverType = 0; _dirty = true; }
+            ImGui.SameLine();
+            if (ImGui.RadioButton("Radial##go", gt == 1)) { cfg.GradOverType = 1; _dirty = true; }
+            ImGui.SameLine();
+            bool rev = cfg.GradOverReverse; if (ImGui.Checkbox("Reverse##go", ref rev)) { cfg.GradOverReverse = rev; _dirty = true; }
+            ImGui.TextUnformatted("Blend"); ImGui.SameLine(110f); ImGui.PushItemWidth(200f);
+            string[] modes = { "Normal", "Multiply", "Screen", "Overlay", "Soft light", "Color", "Add (light)" };
+            int bm = Math.Clamp(cfg.GradOverBlend, 0, modes.Length - 1);
+            if (ImGui.BeginCombo("##goblend", modes[bm]))
+            {
+                for (int k = 0; k < modes.Length; k++) if (ImGui.Selectable(modes[k], k == bm)) { cfg.GradOverBlend = k; _dirty = true; }
+                ImGui.EndCombo();
+            }
+            ImGui.PopItemWidth();
+            cfg.GradOverAmount = Knob("Opacity##go", cfg.GradOverAmount, 0f, 1f, Defaults.GradOverAmount, "How strongly the gradient shows.");
+            if (cfg.GradOverType == 0)
+            {
+                cfg.GradOverAngle = Knob("Angle##go", cfg.GradOverAngle, -180f, 180f, Defaults.GradOverAngle, "Which way it runs. 90 is top to bottom.", "%.0f\u00b0");
+                cfg.GradOverPos = Knob("Position##go", cfg.GradOverPos, -1f, 1f, Defaults.GradOverPos, "Where along that way its middle sits.", "%.3f");
+                cfg.GradOverLength = Knob("Length##go", cfg.GradOverLength, 0.02f, 3f, Defaults.GradOverLength, "Over how much of the frame it changes.", "%.2f");
+            }
+            else
+            {
+                cfg.GradOverCx = Knob("Centre X##go", cfg.GradOverCx, -0.2f, 1.2f, Defaults.GradOverCx, "Where the radial centre is, across.", "%.3f");
+                cfg.GradOverCy = Knob("Centre Y##go", cfg.GradOverCy, -0.2f, 1.2f, Defaults.GradOverCy, "Where the radial centre is, down.", "%.3f");
+                cfg.GradOverLength = Knob("Radius##go", cfg.GradOverLength, 0.02f, 3f, Defaults.GradOverLength, "How far out it reaches its end.", "%.2f");
+            }
+        }
+
+        using (var grp = GroupEn("Color lookup (LUT)", cfg.EnLut && cfg.LutName.Length > 0, cfg.EnLut, v => cfg.EnLut = v,
+                                 zoneGet: () => cfg.ZoneLut, zoneSet: v => cfg.ZoneLut = v))
+        if (grp.Show)
+        {
+            ImGui.TextDisabled("A 3D LUT (.cube or .3dl): film stocks, a colourist's grade, a show's look.\nYour own files only; they live in the plugin's config folder.");
+            var names = LutLibrary.Names();
+            string cur = cfg.LutName.Length == 0 ? "None" : System.IO.Path.GetFileNameWithoutExtension(cfg.LutName);
+            bool missing = cfg.LutName.Length > 0 && !names.Contains(cfg.LutName);
+            ImGui.PushItemWidth(-1f);
+            if (ImGui.BeginCombo("##lut", missing ? cur + "  (not on this computer)" : cur))
+            {
+                if (ImGui.Selectable("None##lutnone", cfg.LutName.Length == 0)) { cfg.LutName = ""; _dirty = true; }
+                foreach (var n in names)
+                    if (ImGui.Selectable(System.IO.Path.GetFileNameWithoutExtension(n) + "##lut" + n, n == cfg.LutName)) { cfg.LutName = n; cfg.EnLut = true; _dirty = true; }
+                ImGui.EndCombo();
+            }
+            ImGui.PopItemWidth();
+            if (missing) ImGui.TextColored(new Vector4(1f, 0.62f, 0.25f, 1f), "This look uses a LUT you do not have; add it to see the look as made.");
+            cfg.LutAmount = Knob("Amount##lut", cfg.LutAmount, 0f, 1f, Defaults.LutAmount, "How much of the LUT to apply.");
+            _lutFound ??= LutLibrary.FindCandidates();
+            if (_lutBusy) ImGui.TextDisabled("Adding\u2026");
+            else
+            {
+                if (_lutFound.Count > 0)
+                {
+                    if (ImGui.SmallButton($"Add the {_lutFound.Count} LUTs found##lutall")) ImportLuts(_lutFound.ToList());
+                    if (ImGui.IsItemHovered()) ImGui.SetTooltip("From your Photoshop install and your Downloads:\n" + string.Join("\n", _lutFound.Select(System.IO.Path.GetFileName).Take(30)));
+                    ImGui.SameLine();
+                }
+                if (ImGui.SmallButton("Add a LUT file\u2026##lutpick"))
+                    _dialogs.OpenFileDialog("Choose a LUT (.cube or .3dl)", "LUT{.cube,.3dl}", (ok, path) =>
+                    {
+                        if (ok && !string.IsNullOrWhiteSpace(path)) ImportLuts(new List<string> { path });
+                    });
+            }
+            if (_lutStatus.Length > 0) ImGui.TextDisabled(_lutStatus);
         }
     }
 
-    private void DrawFxTab(PluginConfig cfg)
+    private void SetBw(PluginConfig cfg, float[] w)
     {
-        using var tab = ImRaii.TabItem("FX");
-        if (!tab) return;
-        FxBody(cfg);
+        cfg.BwReds = w[0]; cfg.BwYellows = w[1]; cfg.BwGreens = w[2]; cfg.BwCyans = w[3]; cfg.BwBlues = w[4]; cfg.BwMagentas = w[5];
+        cfg.BwTint = 0f; cfg.EnBw = true; _dirty = true;
+    }
+
+    private void ImportLuts(List<string> files)
+    {
+        if (_lutBusy) return;
+        _lutBusy = true;
+        System.Threading.Tasks.Task.Run(() =>
+        {
+            int ok = 0; var bad = new List<string>();
+            foreach (var f in files) { var (good, msg) = LutLibrary.Import(f); if (good) ok++; else bad.Add(msg); }
+            _lutStatus = $"Added {ok} LUT{(ok == 1 ? "" : "s")}." + (bad.Count > 0 ? " Skipped: " + string.Join("; ", bad.Take(3)) : "");
+            _lutFound = null;
+            _lutBusy = false;
+        });
+    }
+
+    private float[]? CurveEditor(float[] pts, int chan)
+    {
+        const float size = 240f;
+        var pos = ImGui.GetCursorScreenPos();
+        ImGui.InvisibleButton("##curve", new Vector2(size, size), ImGuiButtonFlags.MouseButtonLeft | ImGuiButtonFlags.MouseButtonRight);
+        var dl = ImGui.GetWindowDrawList();
+        Vector2 ToScreen(float x, float y) => pos + new Vector2(x * size, (1f - y) * size);
+        dl.AddRectFilled(pos, pos + new Vector2(size, size), ImGui.GetColorU32(new Vector4(0.09f, 0.09f, 0.11f, 1f)));
+        uint grid = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.08f));
+        for (int i = 1; i < 4; i++)
+        {
+            dl.AddLine(ToScreen(i / 4f, 0f), ToScreen(i / 4f, 1f), grid);
+            dl.AddLine(ToScreen(0f, i / 4f), ToScreen(1f, i / 4f), grid);
+        }
+        dl.AddLine(ToScreen(0, 0), ToScreen(1, 1), ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.15f)));
+        var col = chan switch { 1 => new Vector4(1f, 0.35f, 0.35f, 1f), 2 => new Vector4(0.4f, 1f, 0.45f, 1f), 3 => new Vector4(0.45f, 0.6f, 1f, 1f), _ => new Vector4(0.95f, 0.95f, 0.95f, 1f) };
+        var table = GradePresets.CurveTable(pts);
+        for (int i = 0; i < 255; i += 3)
+            dl.AddLine(ToScreen(i / 255f, table[i]), ToScreen(Math.Min(i + 3, 255) / 255f, table[Math.Min(i + 3, 255)]), ImGui.GetColorU32(col), 2f);
+
+        var list = Enumerable.Range(0, pts.Length / 2).Select(i => new Vector2(pts[i * 2], pts[i * 2 + 1])).OrderBy(v => v.X).ToList();
+        var m = ImGui.GetMousePos();
+        var mp = new Vector2(Math.Clamp((m.X - pos.X) / size, 0f, 1f), Math.Clamp(1f - (m.Y - pos.Y) / size, 0f, 1f));
+        int near = -1;
+        for (int i = 0; i < list.Count; i++) if (Vector2.Distance(ToScreen(list[i].X, list[i].Y), m) < 9f) near = i;
+        bool changed = false;
+        if (ImGui.IsItemActivated() && ImGui.IsMouseDown(ImGuiMouseButton.Left))
+        {
+            if (near >= 0) _curveDrag = near;
+            else if (list.Count < 16) { list.Add(mp); list = list.OrderBy(v => v.X).ToList(); _curveDrag = list.IndexOf(mp); changed = true; }
+        }
+        if (ImGui.IsItemActive() && _curveDrag >= 0 && _curveDrag < list.Count && ImGui.IsMouseDown(ImGuiMouseButton.Left))
+        {
+            float lo = _curveDrag > 0 ? list[_curveDrag - 1].X + 0.01f : 0f;
+            float hi = _curveDrag < list.Count - 1 ? list[_curveDrag + 1].X - 0.01f : 1f;
+            var np = new Vector2(Math.Clamp(mp.X, lo, hi), mp.Y);
+            if (np != list[_curveDrag]) { list[_curveDrag] = np; changed = true; }
+        }
+        if (!ImGui.IsItemActive()) _curveDrag = -1;
+        if (ImGui.IsItemHovered() && ImGui.IsMouseClicked(ImGuiMouseButton.Right) && near >= 0 && list.Count > 2)
+        {
+            list.RemoveAt(near); changed = true;
+        }
+        for (int i = 0; i < list.Count; i++)
+        {
+            var c = ToScreen(list[i].X, list[i].Y);
+            dl.AddCircleFilled(c, i == near || i == _curveDrag ? 6f : 4.5f, ImGui.GetColorU32(col));
+            dl.AddCircle(c, i == near || i == _curveDrag ? 6f : 4.5f, ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.8f)));
+        }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip($"in {mp.X * 255:0}  out {table[(int)(mp.X * 255)] * 255:0}");
+        if (!changed) return null;
+        var outp = new float[list.Count * 2];
+        for (int i = 0; i < list.Count; i++) { outp[i * 2] = list[i].X; outp[i * 2 + 1] = list[i].Y; }
+        return outp;
+    }
+
+    private void DrawGradientChoice(PluginConfig cfg)
+    {
+        ImGui.Spacing();
+        ImGui.TextUnformatted("Gradient"); ImGui.SameLine(110f);
+        DrawGradientBar(cfg.GradMapStops.Length >= 8 ? cfg.GradMapStops : new[]
+        {
+            0f, cfg.GmShadowR, cfg.GmShadowG, cfg.GmShadowB, 0.5f, cfg.GmMidR, cfg.GmMidG, cfg.GmMidB, 1f, cfg.GmHighR, cfg.GmHighG, cfg.GmHighB,
+        }, 200f, 18f);
+        ImGui.SameLine();
+        if (ImGui.BeginCombo("##gradpick", cfg.GradMapStops.Length >= 8 ? cfg.GradMapName : "The three tones above", ImGuiComboFlags.HeightLarge))
+        {
+            if (ImGui.Selectable("The three tones above##g3", cfg.GradMapStops.Length < 8)) { cfg.GradMapStops = Array.Empty<float>(); cfg.GradMapName = ""; _dirty = true; }
+            LoadPhotoshopGradients();
+            ImGui.InputTextWithHint("##gradfind", "Search gradients", ref _gradFilter, 48);
+            foreach (var g in _grdFound)
+            {
+                if (_gradFilter.Length > 0 && !g.Name.Contains(_gradFilter, StringComparison.OrdinalIgnoreCase)) continue;
+                DrawGradientBar(g.Stops, 90f, 14f);
+                ImGui.SameLine();
+                if (ImGui.Selectable(g.Name + "##grd" + g.Name, g.Name == cfg.GradMapName))
+                {
+                    cfg.GradMapStops = (float[])g.Stops.Clone(); cfg.GradMapName = g.Name;
+                    if (cfg.GradMap <= 0f) cfg.GradMap = 1f;
+                    _dirty = true;
+                }
+            }
+            if (_grdFound.Count == 0) ImGui.TextDisabled("No Photoshop or Krita gradients found on this computer.");
+            ImGui.EndCombo();
+        }
+    }
+
+    private void LoadPhotoshopGradients()
+    {
+        if (_grdFound != null) return;
+        _grdFound = new List<(string, float[], float[])>();
+        foreach (var f in GradePresets.PhotoshopPresetFiles("Required", ".grd").Concat(GradePresets.PhotoshopPresetFiles("Presets", ".grd")))
+        {
+            try { _grdFound.AddRange(GradePresets.ReadGrd(System.IO.File.ReadAllBytes(f))); } catch { }
+        }
+        try { _grdFound.AddRange(KritaResources.Gradients()); } catch { }
+        _grdFound = _grdFound.GroupBy(g => g.Name).Select(g => g.First()).ToList();
+    }
+
+    private static readonly (string Name, float[] Stops, float[] Alpha, int Blend)[] GradOverBuiltins =
+    {
+        ("Sky darkener", new[] { 0f, 0.05f, 0.07f, 0.12f, 1f, 0.05f, 0.07f, 0.12f }, new[] { 0f, 0.85f, 1f, 0f }, 1),
+        ("Sunset wash", new[] { 0f, 1f, 0.55f, 0.25f, 1f, 0.55f, 0.25f, 0.55f }, new[] { 0f, 0.8f, 1f, 0f }, 4),
+        ("Teal to orange", new[] { 0f, 0.1f, 0.55f, 0.6f, 1f, 1f, 0.55f, 0.2f }, Array.Empty<float>(), 4),
+        ("Golden hour glow", new[] { 0f, 1f, 0.8f, 0.45f, 1f, 1f, 0.8f, 0.45f }, new[] { 0f, 0.7f, 1f, 0f }, 2),
+        ("Night blue", new[] { 0f, 0.1f, 0.18f, 0.45f, 1f, 0.1f, 0.18f, 0.45f }, new[] { 0f, 0f, 1f, 0.9f }, 1),
+        ("Ground shadow", new[] { 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f }, new[] { 0f, 0f, 1f, 0.7f }, 1),
+    };
+
+    private static void DrawGradientBar(float[] stops, float w, float h, float[]? alpha = null)
+    {
+        var pos = ImGui.GetCursorScreenPos();
+        ImGui.Dummy(new Vector2(w, h));
+        var t = GradePresets.GradientTable(stops, 64);
+        var at = GradePresets.AlphaTable(alpha ?? Array.Empty<float>(), 64);
+        var dl = ImGui.GetWindowDrawList();
+        for (int i = 0; i < (int)(w / 6f); i++)
+            dl.AddRectFilled(pos + new Vector2(i * 6f, 0f), pos + new Vector2(Math.Min(i * 6f + 6f, w), h),
+                ImGui.GetColorU32(i % 2 == 0 ? new Vector4(0.35f, 0.35f, 0.35f, 1f) : new Vector4(0.55f, 0.55f, 0.55f, 1f)));
+        for (int i = 0; i < 63; i++)
+        {
+            uint a = ImGui.GetColorU32(new Vector4(t[i * 3], t[i * 3 + 1], t[i * 3 + 2], at[i]));
+            uint b = ImGui.GetColorU32(new Vector4(t[(i + 1) * 3], t[(i + 1) * 3 + 1], t[(i + 1) * 3 + 2], at[i + 1]));
+            dl.AddRectFilledMultiColor(pos + new Vector2(w * i / 63f, 0), pos + new Vector2(w * (i + 1) / 63f, h), a, b, b, a);
+        }
     }
 
     private void FxBody(PluginConfig cfg)
@@ -734,6 +1555,8 @@ public sealed class MainWindow : Window, IDisposable
 
         ImGui.TextDisabled("Particles & orbs — in progress, not in this build yet.");
 
+        DrawPattern(cfg);
+        DrawPixelArt(cfg);
     }
 
     private static (bool c2, bool c3, string c3role, bool scaleX, bool scaleY, bool angle, bool hardness, bool offset, bool ramp) BgCaps(int s)
@@ -771,13 +1594,6 @@ public sealed class MainWindow : Window, IDisposable
         }
     }
 
-    private void DrawOverlaysTab(PluginConfig cfg)
-    {
-        using var tab = ImRaii.TabItem("Overlays");
-        if (!tab) return;
-        OverlaysBody(cfg);
-    }
-
     private void OverlaysBody(PluginConfig cfg)
     {
 
@@ -792,23 +1608,33 @@ public sealed class MainWindow : Window, IDisposable
                 ImGui.SameLine(); var gr = cfg.GuideGolden; if (ImGui.Checkbox("Golden ratio", ref gr)) { cfg.GuideGolden = gr; _dirty = true; }
                 var cc = cfg.GuideCenter; if (ImGui.Checkbox("Center cross", ref cc)) { cfg.GuideCenter = cc; _dirty = true; }
                 ImGui.SameLine(); var hz = cfg.GuideHorizon; if (ImGui.Checkbox("Level / horizon", ref hz)) { cfg.GuideHorizon = hz; _dirty = true; }
+                var dg = cfg.GuideDiagonals; if (ImGui.Checkbox("Diagonals", ref dg)) { cfg.GuideDiagonals = dg; _dirty = true; }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Corner to corner. Lines along these lead the eye and add energy.");
+                ImGui.SameLine(); var tr = cfg.GuideTriangle; if (ImGui.Checkbox("Golden triangles", ref tr)) { cfg.GuideTriangle = tr; _dirty = true; }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("For a pose that leans: follow the long line, and put the face where a short one meets it.");
+                var sp = cfg.GuideSpiral; if (ImGui.Checkbox("Golden spiral", ref sp)) { cfg.GuideSpiral = sp; _dirty = true; }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("The face goes where it coils; the rest of the scene follows the curve in.");
+                ImGui.SameLine(); var em = cfg.GuideMargin; if (ImGui.Checkbox("Edge margin", ref em)) { cfg.GuideMargin = em; _dirty = true; }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Keep bright or busy things out of the band between this frame and the edge,\nand feet and hands from just touching it.");
+                if (cfg.GuideSpiral || cfg.GuideTriangle)
+                {
+                    if (Theme.Chip("Turn the spiral / triangles##guideturn", false, "Step through the ways it can face.")) { cfg.GuideTurn = (cfg.GuideTurn + 1) & 3; _dirty = true; }
+                }
                 if (cfg.GuideHorizon)
                     cfg.GuideHorizonY = Knob("Horizon height", cfg.GuideHorizonY, 0f, 1f, 0.5f, "Vertical position of the level line.");
                 cfg.GuideOpacity = Knob("Guide opacity", cfg.GuideOpacity, 0.1f, 1f, 1f, "Opacity of the guide lines.");
             }
+            if (Theme.Chip("Blur check##guides", cfg.DebugShowBlur, BlurCheckTip)) ToggleBlurCheck(cfg);
+            if (cfg.DebugShowBlur) ImGui.TextColored(new Vector4(1f, 0.62f, 0.25f, 1f), "The blur check is on. Click it again to see the shot.");
             ImGui.Spacing();
         }
 
         DrawTextGroup(cfg);
 
         DrawElementsGroup(cfg);
-    }
 
-    private void DrawBackgroundTab(PluginConfig cfg)
-    {
-        using var tab = ImRaii.TabItem("Background");
-        if (!tab) return;
-        BackgroundBody(cfg);
+        DrawPaintLayer(cfg, 1);
+        DrawPaintLayer(cfg, 2);
     }
 
     private void BackgroundBody(PluginConfig cfg)
@@ -865,6 +1691,61 @@ public sealed class MainWindow : Window, IDisposable
             cfg.FogStart = Knob("Fog start", cfg.FogStart, 0f, 0.5f, Defaults.FogStart, "How far out the fog begins.");
             var fog = ColorPick("Fog color", new Vector3(cfg.FogColorR, cfg.FogColorG, cfg.FogColorB), new Vector3(Defaults.FogColorR, Defaults.FogColorG, Defaults.FogColorB));
             cfg.FogColorR = fog.X; cfg.FogColorG = fog.Y; cfg.FogColorB = fog.Z;
+        }
+
+        DrawSky(cfg);
+
+        using (var grp = GroupEn("Mist", cfg.MistAmount > 0f, cfg.EnMist, v => cfg.EnMist = v,
+                              zoneGet: () => cfg.ZoneMist, zoneSet: v => cfg.ZoneMist = v, maskOnly: true))
+        if (grp.Show)
+        {
+            if (!_live.DepthAvailable)
+                ImGui.TextDisabled("Needs depth to sit in the scene; without it, it is an even veil.");
+            ImGui.TextDisabled("Real mist: it thickens with distance, can lie on the ground while a\nface stands clear of it, drifts in banks, glows where lamps are, and\nsoftens what it hides. Start from one of these:");
+            DrawMistPresets(cfg);
+            cfg.MistAmount = Knob("Amount", cfg.MistAmount, 0f, 1f, Defaults.MistAmount, "Overall strength.");
+            cfg.MistThick = Knob("Thickness", cfg.MistThick, 0f, 1f, Defaults.MistThick,
+                "How quickly it hides things with distance. Near 0 a faint haze that only\n" +
+                "touches the far distance; at 1 a wall a few metres away.");
+            cfg.MistStart = Knob("Clear air", cfg.MistStart, 0f, 20f, Defaults.MistStart,
+                "Metres of clear air in front of the camera before the mist begins.", "%.1f m");
+            ImGui.Spacing(); ImGui.TextDisabled("Where it lies");
+            cfg.MistTop = Knob("Mist top", cfg.MistTop, -3f, 10f, Defaults.MistTop,
+                "How high it reaches, in metres above the camera. Below 0 it lies on the\n" +
+                "ground: the floor far off sits inside it while a standing figure rises out\n" +
+                "of it. 10 is no top at all: it fills the air.", "%.1f m");
+            if (cfg.MistTop < 9.9f)
+                cfg.MistFall = Knob("  Top softness", cfg.MistFall, 0.05f, 4f, Defaults.MistFall,
+                    "How gradually it thins out above its top, in metres.", "%.2f m");
+            cfg.MistHorizon = Knob("Horizon", cfg.MistHorizon, 0f, 1f, Defaults.MistHorizon,
+                "Where a level view meets the horizon on screen. Move it when the camera is\n" +
+                "tilted, so the mist lies flat instead of on a slope.");
+            ImGui.Spacing(); ImGui.TextDisabled("Banks");
+            cfg.MistWisps = Knob("Banks", cfg.MistWisps, 0f, 1f, Defaults.MistWisps,
+                "0 is an even veil. Higher breaks it into banks with clear gaps between them.\n" +
+                "The banks sit in the scene, so near ones are large and far ones small.");
+            if (cfg.MistWisps > 0f)
+            {
+                cfg.MistScale = Knob("  Bank size", cfg.MistScale, 0.2f, 4f, Defaults.MistScale, "Size of the banks.");
+                cfg.MistStretch = Knob("  Stretch", cfg.MistStretch, 0.5f, 6f, Defaults.MistStretch, "How much longer than deep the banks are.");
+                cfg.MistDrift = Knob("  Drift", cfg.MistDrift, -2f, 2f, Defaults.MistDrift,
+                    "How far the banks move as Phase changes, and which way.");
+            }
+            ImGui.Spacing(); ImGui.TextDisabled("Light");
+            var mc = ColorPick("Mist colour", new Vector3(cfg.MistR, cfg.MistG, cfg.MistB), new Vector3(Defaults.MistR, Defaults.MistG, Defaults.MistB));
+            cfg.MistR = mc.X; cfg.MistG = mc.Y; cfg.MistB = mc.Z;
+            cfg.MistGlow = Knob("Scene light in it", cfg.MistGlow, 0f, 1.5f, Defaults.MistGlow,
+                "Mist is lit by what is around it: brighter beside bright things, and every\n" +
+                "lamp spills a halo into it. 0 is flat colour.");
+            cfg.MistSoften = Knob("Soften", cfg.MistSoften, 0f, 1f, Defaults.MistSoften,
+                "Light scattered by mist blurs as well as fades, so what is deep in it goes soft.");
+            cfg.MistSun = Knob("Light through it", cfg.MistSun, 0f, 2f, Defaults.MistSun,
+                "A light behind the mist lighting it up: the glow around a low sun or a\nstreet lamp seen through fog.");
+            if (cfg.MistSun > 0f)
+            {
+                cfg.MistSunX = Knob("  Light X", cfg.MistSunX, -0.2f, 1.2f, Defaults.MistSunX, "Where the light is, across the frame.");
+                cfg.MistSunY = Knob("  Light Y", cfg.MistSunY, -0.2f, 1.2f, Defaults.MistSunY, "Where the light is, down the frame.");
+            }
         }
 
         using (var grp = GroupEn("Solid backdrop (fill)", cfg.BgFill > 0f, cfg.EnBgFill, v => cfg.EnBgFill = v,
@@ -1088,13 +1969,6 @@ public sealed class MainWindow : Window, IDisposable
         if (cfg.FgSeamDepthBend != 0f) cfg.FgSeamDepthRef = Knob("Depth neutral", cfg.FgSeamDepthRef, 0f, 1f, Defaults.FgSeamDepthRef, "The depth the bend treats as flat.");
     }
 
-    private void DrawCameraTab(PluginConfig cfg)
-    {
-        using var tab = ImRaii.TabItem("Camera");
-        if (!tab) return;
-        CameraBody(cfg);
-    }
-
     private void CameraBody(PluginConfig cfg)
     {
 
@@ -1176,13 +2050,6 @@ public sealed class MainWindow : Window, IDisposable
         }
 
     }
-    private void DrawLightTab(PluginConfig cfg)
-    {
-        using var tab = ImRaii.TabItem("Light");
-        if (!tab) return;
-        LightBody(cfg);
-    }
-
     private void LightBody(PluginConfig cfg)
     {
 
@@ -1308,14 +2175,8 @@ public sealed class MainWindow : Window, IDisposable
             cfg.GroundLevel = Knob("Theme floor line", cfg.GroundLevel, 0.3f, 0.95f, Defaults.GroundLevel, "Only for themes that draw their own floor (Tempe, Forge, Synthwave, Sunset): the horizon / waterline height.");
         }
 
+        DrawFlare(cfg);
     }
-    private void DrawSubjectTab(PluginConfig cfg)
-    {
-        using var tab = ImRaii.TabItem("Subject");
-        if (!tab) return;
-        SubjectBody(cfg);
-    }
-
     private void SubjectBody(PluginConfig cfg)
     {
 
@@ -1377,12 +2238,21 @@ public sealed class MainWindow : Window, IDisposable
                 ImGui.TextDisabled("Needs depth — enable live preview in gpose.");
             ImGui.TextDisabled("A glossy wet-look on the SUBJECT (FFXIV's wet flag skips skin).");
             cfg.WetAmount = Knob("Amount", cfg.WetAmount, 0f, 1f, Defaults.WetAmount, "Master strength (0 = off).");
+            cfg.WetCover = Knob("Coverage", cfg.WetCover, 0f, 1f, Defaults.WetCover,
+                "1 is soaked all over. Lower leaves it wet in patches, as after a splash.");
             cfg.WetDeepen = Knob("Soak (darken)", cfg.WetDeepen, 0f, 1f, Defaults.WetDeepen, "The main wet cue: a water film darkens the whole surface (darks more than brights) and enriches saturation. Brightness comes back through the sheen. Wet hair/skin/fabric all read mostly through this.");
             ImGui.Spacing(); ImGui.TextDisabled("Sheen — how it catches light");
             cfg.WetHighlight = Knob("Highlight follow", cfg.WetHighlight, 0f, 2f, Defaults.WetHighlight, "Amplifies the character's EXISTING highlights, so the sheen tracks the real game / plugin key light wherever it falls. The most natural control.");
             cfg.WetFresnel = Knob("Edge sheen", cfg.WetFresnel, 0f, 2f, Defaults.WetFresnel, "Wet glow at grazing angles / relief edges. View-based, so it reads wet under any lighting.");
             cfg.WetShine = Knob("Directional glint", cfg.WetShine, 0f, 2f, Defaults.WetShine, "An added specular hotspot from the Light X/Y direction below (artistic control on top of the light-following sheen).");
             cfg.WetRough = Knob("Roughness", cfg.WetRough, 0f, 1f, Defaults.WetRough, "Tight glossy highlight (0) -> broad satin sheen (1).");
+            cfg.WetShape = Knob("Follow body shape", cfg.WetShape, 0f, 1f, Defaults.WetShape,
+                "Bends the sheen round the body, using depth: highlights run along the curve\n" +
+                "of an arm or a shoulder instead of sitting on the skin like a print. The\n" +
+                "biggest single step towards a wet body.");
+            cfg.WetReflect = Knob("Reflect surroundings", cfg.WetReflect, 0f, 1f, Defaults.WetReflect,
+                "Water is a mirror at a glancing angle. The sheen takes the colours around\n" +
+                "the character instead of always being white: warm by a fire, blue at night.");
             if (cfg.WetShine > 0f)
             {
                 cfg.WetLightX = Knob("Light X", cfg.WetLightX, -1f, 1f, Defaults.WetLightX, "Direction the directional glint catches from (left/right).");
@@ -1395,18 +2265,21 @@ public sealed class MainWindow : Window, IDisposable
                 cfg.WetDropSize = Knob("  Bead size", cfg.WetDropSize, 0f, 1f, Defaults.WetDropSize, "Size of each droplet.");
                 cfg.WetDropDensity = Knob("  Density", cfg.WetDropDensity, 0f, 1f, Defaults.WetDropDensity, "How many droplets (finer = more, smaller cells).");
                 cfg.WetDropTrail = Knob("  Runs", cfg.WetDropTrail, 0f, 1f, Defaults.WetDropTrail, "Elongate droplets into downward runs / trickles.");
+                cfg.WetRefract = Knob("  Lens drops", cfg.WetRefract, 0f, 1f, Defaults.WetRefract,
+                    "Each bead shows what is under it, magnified, with a dark rim, a small bright\n" +
+                    "caustic and a soft shadow beside it. What makes a drop look like water.");
             }
+            ImGui.Spacing(); ImGui.TextDisabled("Running water");
+            cfg.WetRuns = Knob("Runs", cfg.WetRuns, 0f, 1f, Defaults.WetRuns,
+                "Thin threads of water finding their way down, each ending in a drop.");
+            if (cfg.WetRuns > 0f)
+                cfg.WetRunLen = Knob("  Length", cfg.WetRunLen, 0f, 1f, Defaults.WetRunLen, "How far each thread runs.");
             ImGui.Spacing();
             cfg.WetDepth = Knob("Subject depth", cfg.WetDepth, 0.02f, 0.4f, Defaults.WetDepth, "How near a pixel must be to count as the subject.", "%.3f");
         }
 
-    }
+        ImGui.TextDisabled("Liquids \u2014 in progress, not in this build yet.");
 
-    private void DrawExportTab(PluginConfig cfg)
-    {
-        using var tab = ImRaii.TabItem("Export");
-        if (!tab) return;
-        ExportBody(cfg);
     }
 
     private void ExportBody(PluginConfig cfg)
@@ -1593,7 +2466,7 @@ public sealed class MainWindow : Window, IDisposable
             if (ImGui.Checkbox("  Preview the matte", ref mt))
             {
                 cfg.DebugShowMatte = mt;
-                if (mt) { cfg.DebugShowGate = false; cfg.DebugShowDepth = false; cfg.DebugShowClipping = false; cfg.DebugShowMask = false; }
+                if (mt) { cfg.DebugShowGate = false; cfg.DebugShowDepth = false; cfg.DebugShowClipping = false; cfg.DebugShowMask = false; cfg.DebugShowBlur = false; }
                 _dirty = true;
             }
             if (ImGui.IsItemHovered()) ImGui.SetTooltip(
@@ -2616,7 +3489,19 @@ public sealed class MainWindow : Window, IDisposable
     private float Knob(string label, float v, float min, float max, float def, string? tip = null, string fmt = "%.2f",
                        ImGuiSliderFlags flags = ImGuiSliderFlags.None)
     {
-        ImGui.TextUnformatted(Shown(label));
+        float lw = LabelColumn();
+        var pos = ImGui.GetCursorScreenPos();
+        bool moved = MathF.Abs(v - def) > 1e-5f;
+        ImGui.AlignTextToFramePadding();
+        using (ImRaii.PushColor(ImGuiCol.Text, moved ? Theme.S.Primary : Theme.S.OnSurface))
+        {
+            ImGui.PushClipRect(pos, pos + new Vector2(lw - 6f, ImGui.GetFrameHeight() + 2f), true);
+            ImGui.TextUnformatted(Shown(label));
+            ImGui.PopClipRect();
+        }
+        if (ImGui.IsItemHovered() && tip != null) ImGui.SetTooltip(Shown(label).Trim() + "\n" + tip);
+        ImGui.SameLine(0f, 0f);
+        ImGui.SetCursorScreenPos(new Vector2(pos.X + lw, pos.Y));
         var t = v;
         ImGui.PushItemWidth(-1f);
         if (ImGui.SliderFloat("##" + label, ref t, min, max, fmt, flags)) _dirty = true;
@@ -2628,6 +3513,8 @@ public sealed class MainWindow : Window, IDisposable
                              + "Ctrl-click: type a value. Right-click: reset to default");
         return t;
     }
+
+    private static float LabelColumn() => Math.Clamp(ImGui.GetContentRegionAvail().X * 0.38f, 96f, 220f);
 
     private static string Shown(string label)
     {
@@ -2972,6 +3859,897 @@ public sealed class MainWindow : Window, IDisposable
         });
     }
 
+    private static void DrawLevelsBar(PluginConfig cfg)
+    {
+        var dl = ImGui.GetWindowDrawList();
+        var p = ImGui.GetCursorScreenPos() + new Vector2(110f, 2f);
+        float w = 260f, h = 12f;
+        dl.AddRectFilledMultiColor(p, p + new Vector2(w, h), 0xFF000000, 0xFFFFFFFF, 0xFFFFFFFF, 0xFF000000);
+        void Mark(float t, uint col) { float x = p.X + Math.Clamp(t, 0f, 1f) * w; dl.AddTriangleFilled(new Vector2(x, p.Y + h + 7f), new Vector2(x - 5f, p.Y + h + 14f), new Vector2(x + 5f, p.Y + h + 14f), col); }
+        Mark(cfg.LvInBlack, 0xFF202020); Mark(cfg.LvInWhite, 0xFFF0F0F0);
+        float mid = cfg.LvInBlack + (cfg.LvInWhite - cfg.LvInBlack) * MathF.Pow(0.5f, Math.Max(cfg.LvGamma, 0.05f));
+        Mark(mid, 0xFF808080);
+        ImGui.Dummy(new Vector2(w + 110f, h + 16f));
+    }
+
+    private Vector3 ColorTriple(string label, Vector3 v, float min, float max, float def, string tip)
+    {
+        ImGui.TextUnformatted(label); ImGui.SameLine(110f);
+        float w = 84f;
+        var outp = v;
+        for (int k = 0; k < 3; k++)
+        {
+            if (k > 0) ImGui.SameLine();
+            ImGui.PushItemWidth(w);
+            float x = k == 0 ? v.X : k == 1 ? v.Y : v.Z;
+            ImGui.PushStyleColor(ImGuiCol.FrameBg, k == 0 ? new Vector4(0.35f, 0.12f, 0.12f, 1f) : k == 1 ? new Vector4(0.12f, 0.3f, 0.14f, 1f) : new Vector4(0.12f, 0.16f, 0.36f, 1f));
+            if (ImGui.DragFloat($"##{label}{k}", ref x, (max - min) / 400f, min, max, "%.3f")) _dirty = true;
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(tip + "\nDouble-click to type; right-click resets.");
+            if (ImGui.IsItemClicked(ImGuiMouseButton.Right)) { x = def; _dirty = true; }
+            ImGui.PopStyleColor();
+            ImGui.PopItemWidth();
+            if (k == 0) outp.X = x; else if (k == 1) outp.Y = x; else outp.Z = x;
+        }
+        return outp;
+    }
+
+    private static readonly (string Name, uint[] Hex)[] BuiltInPalettes =
+    {
+        ("Four greens", new uint[] { 0x0f380f, 0x306230, 0x8bac0f, 0x9bbc0f }),
+        ("Four greys", new uint[] { 0x000000, 0x555555, 0xaaaaaa, 0xffffff }),
+        ("Black and white", new uint[] { 0x000000, 0xffffff }),
+        ("Sepia six", new uint[] { 0x2b1d0e, 0x4e3820, 0x7a5a35, 0xa9855a, 0xd4b896, 0xf3e6cf }),
+        ("Dusk eight", new uint[] { 0x1a1c2c, 0x3b2d4f, 0x6b3e75, 0xb05a7a, 0xe07a5f, 0xf2b880, 0xf7e2b0, 0x5d8aa8 }),
+        ("Neon eight", new uint[] { 0x0d0221, 0x261447, 0x2de2e6, 0xff3864, 0xf6019d, 0xfd1d53, 0xffd319, 0xf9f871 }),
+        ("Forest eight", new uint[] { 0x10140e, 0x24331b, 0x3c5a2a, 0x6b8f3a, 0xa3b86c, 0xd9d4a0, 0x7a5c3a, 0x3e2a1c }),
+        ("Ice six", new uint[] { 0x0b1320, 0x1d3557, 0x3c6e9f, 0x7fb3d5, 0xc4e2f0, 0xf4fbff }),
+        ("Ember six", new uint[] { 0x120606, 0x3d0c0c, 0x7a1a0f, 0xc2410c, 0xf59e0b, 0xfde68a }),
+    };
+
+    private void SetPalette(PluginConfig cfg, string name, IReadOnlyList<(float R, float G, float B)> cols)
+    {
+        int n = Math.Min(cols.Count, 32);
+        var arr = new float[96];
+        for (int k = 0; k < n; k++) { arr[k * 3] = cols[k].R; arr[k * 3 + 1] = cols[k].G; arr[k * 3 + 2] = cols[k].B; }
+        cfg.PalColors = arr; cfg.PalCount = n; cfg.PalName = name; cfg.EnPal = true; _dirty = true;
+    }
+
+    private void DrawPixelArt(PluginConfig cfg)
+    {
+        using var grp = GroupEn("Pixel art", cfg.EnPal && cfg.PalAmount > 0f, cfg.EnPal, v => cfg.EnPal = v,
+                                zoneGet: () => cfg.ZonePal, zoneSet: v => cfg.ZonePal = v, maskOnly: true);
+        if (!grp.Show) return;
+        ImGui.TextDisabled("Big pixels and a limited palette, ordered-dithered the way old games were.\nEither on its own works too: a palette at pixel size 1, or big pixels with no palette.");
+        cfg.PalPixel = Knob("Pixel size", cfg.PalPixel, 1f, 24f, Defaults.PalPixel, "How big one pixel is, in pixels of a 1080-high picture (it scales with an export).\n1 keeps every pixel.", "%.0f");
+        ImGui.TextUnformatted("Palette"); ImGui.SameLine(110f); ImGui.PushItemWidth(-1f);
+        if (ImGui.BeginCombo("##palpick", cfg.PalCount >= 2 ? $"{cfg.PalName} ({cfg.PalCount})" : "None (keep the colours)", ImGuiComboFlags.HeightLarge))
+        {
+            if (ImGui.Selectable("None (keep the colours)##palnone", cfg.PalCount < 2)) { cfg.PalCount = 0; cfg.PalName = ""; _dirty = true; }
+            foreach (var (name, hex) in BuiltInPalettes)
+                if (ImGui.Selectable(name + "##palb" + name, name == cfg.PalName))
+                    SetPalette(cfg, name, hex.Select(h => (((h >> 16) & 255) / 255f, ((h >> 8) & 255) / 255f, (h & 255) / 255f)).ToList());
+            DrawSwatchBooksLoad();
+            ImGui.Separator();
+            foreach (var (name, cols) in _swatchBooks!)
+            {
+                if (cols.Count < 2) continue;
+                if (ImGui.Selectable($"{name} ({Math.Min(cols.Count, 32)}{(cols.Count > 32 ? " of " + cols.Count : "")})##palsw" + name, name == cfg.PalName))
+                    SetPalette(cfg, name, cols.Select(c => (c.R, c.G, c.B)).ToList());
+            }
+            ImGui.EndCombo();
+        }
+        ImGui.PopItemWidth();
+        if (cfg.PalCount >= 2)
+        {
+            ImGui.Dummy(new Vector2(104f, 0f)); ImGui.SameLine();
+            for (int k = 0; k < cfg.PalCount && k < 32; k++)
+            {
+                if (k > 0) ImGui.SameLine(0f, 2f);
+                var col = new Vector3(cfg.PalColors[k * 3], cfg.PalColors[k * 3 + 1], cfg.PalColors[k * 3 + 2]);
+                if (ImGui.ColorEdit3("##palc" + k, ref col, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel))
+                {
+                    var a = (float[])cfg.PalColors.Clone();
+                    a[k * 3] = col.X; a[k * 3 + 1] = col.Y; a[k * 3 + 2] = col.Z;
+                    cfg.PalColors = a; _dirty = true;
+                }
+            }
+            cfg.PalDither = Knob("Dither", cfg.PalDither, 0f, 1.5f, Defaults.PalDither, "Ordered dithering between the palette's colours: 0 flat bands, 1 the classic checker.");
+        }
+        cfg.PalAmount = Knob("Strength##pal", cfg.PalAmount, 0f, 1f, Defaults.PalAmount, "How much of it applies.");
+    }
+
+    private void DrawFlare(PluginConfig cfg)
+    {
+        using var grp = GroupEn("Lens flare", cfg.EnFlare && cfg.FlareAmount > 0f, cfg.EnFlare, v => cfg.EnFlare = v,
+                                zoneGet: () => cfg.ZoneFlare, zoneSet: v => cfg.ZoneFlare = v, maskOnly: true);
+        if (!grp.Show) return;
+        ImGui.TextDisabled("What a bright light does inside a lens: a glow, a starburst from the blades,\na halo ring, and ghosts mirrored through the middle of the frame.");
+        cfg.FlareAmount = Knob("Strength##fl", cfg.FlareAmount, 0f, 2f, Defaults.FlareAmount, "How bright the flare is.");
+        cfg.FlareX = Knob("Light X##fl", cfg.FlareX, -0.2f, 1.2f, Defaults.FlareX, "Where the light is, across the frame. Put it on the sun or a lamp.", "%.3f");
+        cfg.FlareY = Knob("Light Y##fl", cfg.FlareY, -0.2f, 1.2f, Defaults.FlareY, "Where the light is, down the frame.", "%.3f");
+        cfg.FlareSize = Knob("Size##fl", cfg.FlareSize, 0.05f, 1.5f, Defaults.FlareSize, "How large the glow, star and halo are.");
+        var fc = ColorPick("Colour##fl", new Vector3(cfg.FlareR, cfg.FlareG, cfg.FlareB), new Vector3(Defaults.FlareR, Defaults.FlareG, Defaults.FlareB));
+        cfg.FlareR = fc.X; cfg.FlareG = fc.Y; cfg.FlareB = fc.Z;
+        cfg.FlareStar = Knob("Starburst##fl", cfg.FlareStar, 0f, 2f, Defaults.FlareStar, "Rays from the aperture blades.");
+        if (cfg.FlareStar > 0f) cfg.FlareRays = Knob("  Blades##fl", cfg.FlareRays, 3f, 12f, Defaults.FlareRays, "How many blades the aperture has: the number of ray pairs.", "%.0f");
+        cfg.FlareHalo = Knob("Halo##fl", cfg.FlareHalo, 0f, 2f, Defaults.FlareHalo, "A faint ring round the light.");
+        cfg.FlareGhosts = Knob("Ghosts##fl", cfg.FlareGhosts, 0f, 2f, Defaults.FlareGhosts, "Reflections between the lens elements, along the line through the centre.");
+    }
+
+    private List<string>? _patFound;
+    private bool _patBusy;
+    private string _patStatus = "";
+    private string _patFilter = "";
+    private static readonly string[] BlendNames = { "Normal", "Multiply", "Screen", "Overlay", "Soft light", "Color", "Add (light)" };
+
+    private float _patMakeDensity = 0.4f;
+
+    private void DrawPattern(PluginConfig cfg)
+    {
+        using var grp = GroupEn("Texture overlay (paper, canvas)", cfg.EnPattern && cfg.PatternName.Length > 0, cfg.EnPattern, v => cfg.EnPattern = v,
+                                zoneGet: () => cfg.ZonePattern, zoneSet: v => cfg.ZonePattern = v, maskOnly: true);
+        if (!grp.Show) return;
+        ImGui.TextDisabled("The medium the picture is on: paper, canvas, linen, film. With Ink, Halftone,\nCel or Kuwahara it is what turns a filter into a print or a painting.");
+        var names = Patterns.Names();
+        ImGui.PushItemWidth(-1f);
+        if (ImGui.BeginCombo("##pattern", cfg.PatternName.Length == 0 ? "Choose a texture\u2026" : cfg.PatternName, ImGuiComboFlags.HeightLarge))
+        {
+            ImGui.InputTextWithHint("##patfind", "Search", ref _patFilter, 48);
+            int k = 0;
+            foreach (var n in names)
+            {
+                if (_patFilter.Length > 0 && !n.Contains(_patFilter, StringComparison.OrdinalIgnoreCase)) continue;
+                if (k % 5 != 0) ImGui.SameLine();
+                k++;
+                ImGui.BeginGroup();
+                var at = ImGui.GetCursorScreenPos();
+                bool shown = false;
+                if (ImGui.IsRectVisible(at, at + new Vector2(72f, 72f)))
+                {
+                    try
+                    {
+                        var wrap = Services.TextureProvider.GetFromFile(Patterns.PickerImage(n)).GetWrapOrDefault();
+                        if (wrap != null)
+                        {
+                            shown = true;
+                            if (ImGui.ImageButton(wrap.Handle, new Vector2(64f, 64f))) { cfg.PatternName = n; cfg.EnPattern = true; _dirty = true; ImGui.CloseCurrentPopup(); }
+                        }
+                    }
+                    catch { }
+                }
+                if (!shown) ImGui.Dummy(new Vector2(72f, 72f));
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip(n);
+                ImGui.EndGroup();
+            }
+            if (names.Count == 0) ImGui.TextDisabled("No textures yet: add some below.");
+            ImGui.EndCombo();
+        }
+        ImGui.PopItemWidth();
+        if (_patBusy) ImGui.TextDisabled("Adding\u2026");
+        else
+        {
+            _patFound ??= Patterns.FindCandidates();
+            if (_patFound.Count > 0)
+            {
+                if (ImGui.SmallButton($"Add the patterns found ({_patFound.Count} sets)##patall"))
+                {
+                    var todo = _patFound.ToList();
+                    _patBusy = true;
+                    System.Threading.Tasks.Task.Run(() =>
+                    {
+                        var msgs = todo.Select(f => Patterns.Import(f).Message).ToList();
+                        _patStatus = string.Join("\n", msgs.Take(4));
+                        _patFound = null; _patBusy = false;
+                    });
+                }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip(string.Join("\n", _patFound.Select(System.IO.Path.GetFileName)));
+                ImGui.SameLine();
+            }
+            ImGui.PushItemWidth(150f);
+            if (ImGui.BeginCombo("##patmake", "Make a texture\u2026"))
+            {
+                ImGui.TextDisabled("Seamless tiles made here: no files needed.");
+                foreach (var kind in Patterns.Makeable)
+                    if (ImGui.Selectable(kind + "##mk" + kind))
+                    {
+                        try
+                        {
+                            cfg.PatternName = Patterns.MakeAndStore(kind, _patMakeDensity, Environment.TickCount);
+                            cfg.EnPattern = true;
+                            if (cfg.PatternBlend == 0) cfg.PatternBlend = 4;
+                            _patStatus = $"Made {cfg.PatternName}.";
+                            _dirty = true;
+                        }
+                        catch (Exception ex) { _patStatus = "Could not make it: " + ex.Message; }
+                    }
+                ImGui.SliderFloat("Fine to coarse##mkd", ref _patMakeDensity, 0f, 1f, "%.2f");
+                ImGui.EndCombo();
+            }
+            ImGui.PopItemWidth();
+            ImGui.SameLine();
+            if (ImGui.SmallButton("Add a .pat, .png or Krita .bundle\u2026##patpick"))
+                _dialogs.OpenFileDialog("Choose a texture (.pat, .png, or a Krita .bundle)", "Textures{.pat,.png,.bundle}", (ok, path) =>
+                {
+                    if (ok && !string.IsNullOrWhiteSpace(path)) _patStatus = Patterns.Import(path).Message;
+                });
+        }
+        if (_patStatus.Length > 0) ImGui.TextDisabled(_patStatus);
+        if (cfg.PatternName.Length > 0 && !names.Contains(cfg.PatternName))
+            ImGui.TextColored(new Vector4(1f, 0.62f, 0.25f, 1f), "This look's texture is not on this computer.");
+        cfg.PatternAmount = Knob("Strength##pat", cfg.PatternAmount, 0f, 1f, Defaults.PatternAmount, "How strongly the texture shows.");
+        cfg.PatternScale = Knob("Size##pat", cfg.PatternScale, 0.02f, 2f, Defaults.PatternScale, "How big one tile is, as a share of the frame's height.", "%.3f");
+        cfg.PatternContrast = Knob("Contrast##pat", cfg.PatternContrast, 0f, 4f, Defaults.PatternContrast, "How deep the texture's grain is.");
+        ImGui.TextUnformatted("Blend"); ImGui.SameLine(110f); ImGui.PushItemWidth(200f);
+        int pb = Math.Clamp(cfg.PatternBlend, 0, BlendNames.Length - 1);
+        if (ImGui.BeginCombo("##patblend", BlendNames[pb]))
+        {
+            for (int k = 0; k < BlendNames.Length; k++) if (ImGui.Selectable(BlendNames[k], k == pb)) { cfg.PatternBlend = k; _dirty = true; }
+            ImGui.EndCombo();
+        }
+        ImGui.PopItemWidth();
+        bool mono = cfg.PatternMono;
+        if (ImGui.Checkbox("Texture only, not its colour##pat", ref mono)) { cfg.PatternMono = mono; _dirty = true; }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Uses the texture's light and shade only, so a coloured paper adds its grain without tinting.");
+    }
+
+    private List<(string Path, string Name)>? _psSkies;
+    private bool _skyBusy;
+    private string _skyStatus = "";
+
+    private void DrawSky(PluginConfig cfg)
+    {
+        using var grp = GroupEn("Sky replacement", cfg.EnSky && cfg.SkyName.Length > 0, cfg.EnSky, v => cfg.EnSky = v,
+                                zoneGet: () => cfg.ZoneSky, zoneSet: v => cfg.ZoneSky = v, maskOnly: true);
+        if (!grp.Show) return;
+        if (!_live.DepthAvailable) ImGui.TextDisabled("Needs depth: the sky is found by being farthest away.");
+        ImGui.TextDisabled("Puts a photographed sky where the game's sky is, before every effect, and\nlets it light the scene. Your own pictures, or the skies in your Photoshop.");
+        var names = SkyLibrary.Names();
+        bool missing = cfg.SkyName.Length > 0 && !names.Contains(cfg.SkyName);
+        ImGui.PushItemWidth(-1f);
+        if (ImGui.BeginCombo("##sky", cfg.SkyName.Length == 0 ? "Choose a sky\u2026" : cfg.SkyName + (missing ? "  (not on this computer)" : ""), ImGuiComboFlags.HeightLarge))
+        {
+            foreach (var n in names)
+            {
+                var at = ImGui.GetCursorScreenPos();
+                if (ImGui.IsRectVisible(at, at + new Vector2(96f, 54f)))
+                {
+                    try
+                    {
+                        var wrap = Services.TextureProvider.GetFromFile(SkyLibrary.PickerImage(n)).GetWrapOrDefault();
+                        if (wrap != null) { ImGui.Image(wrap.Handle, new Vector2(96f, 54f)); ImGui.SameLine(); }
+                    }
+                    catch { }
+                }
+                if (ImGui.Selectable(n + "##sky" + n, n == cfg.SkyName, ImGuiSelectableFlags.None, new Vector2(0, 54f))) { cfg.SkyName = n; cfg.EnSky = true; _dirty = true; }
+            }
+            if (names.Count == 0) ImGui.TextDisabled("No skies yet: add some below.");
+            ImGui.EndCombo();
+        }
+        ImGui.PopItemWidth();
+        if (_skyBusy) ImGui.TextDisabled("Adding skies\u2026");
+        else
+        {
+            _psSkies ??= SkyLibrary.PhotoshopSkies().Where(s => !names.Contains(s.Name)).ToList();
+            if (_psSkies.Count > 0)
+            {
+                if (ImGui.SmallButton($"Add Photoshop's {_psSkies.Count} skies##psskies"))
+                {
+                    var todo = _psSkies.ToList();
+                    _skyBusy = true;
+                    System.Threading.Tasks.Task.Run(() =>
+                    {
+                        int ok = 0;
+                        foreach (var (p, n) in todo) if (SkyLibrary.Import(p, n).Ok) ok++;
+                        _skyStatus = $"Added {ok} skies.";
+                        _psSkies = null; _skyBusy = false;
+                    });
+                }
+                ImGui.SameLine();
+            }
+            if (ImGui.SmallButton("Add a picture\u2026##skypick"))
+                _dialogs.OpenFileDialog("Choose a sky picture", "Pictures{.jpg,.jpeg,.png,.bmp,.webp}", (ok, path) =>
+                {
+                    if (!ok || string.IsNullOrWhiteSpace(path)) return;
+                    var (good, msg) = SkyLibrary.Import(path);
+                    _skyStatus = msg;
+                    if (good) { cfg.SkyName = System.IO.Path.GetFileNameWithoutExtension(path); cfg.EnSky = true; _dirty = true; }
+                });
+        }
+        if (_skyStatus.Length > 0) ImGui.TextDisabled(_skyStatus);
+        if (missing) ImGui.TextColored(new Vector4(1f, 0.62f, 0.25f, 1f), "This look's sky is not on this computer; add it (or pick another).");
+
+        cfg.SkyAmount = Knob("Amount##sky", cfg.SkyAmount, 0f, 1f, Defaults.SkyAmount, "How much of the new sky shows.");
+        cfg.SkyReach = Knob("Reach##sky", cfg.SkyReach, 0.9f, 0.9999f, Defaults.SkyReach,
+            "How far away counts as sky. At the top only the sky itself; lower also takes\nfar mountains and haze, for a sky that comes down to a nearer horizon.", "%.4f");
+        cfg.SkyEdge = Knob("Edge softness##sky", cfg.SkyEdge, 0.5f, 8f, Defaults.SkyEdge, "Pixels over which the old sky gives way to the new one: hair and leaves.", "%.1f px");
+        ImGui.Spacing(); ImGui.TextDisabled("Placing it");
+        cfg.SkyScale = Knob("Zoom##sky", cfg.SkyScale, 1f, 4f, Defaults.SkyScale, "Enlarges the picture: pick a part of it.");
+        cfg.SkyOffX = Knob("Move across##sky", cfg.SkyOffX, -0.5f, 0.5f, Defaults.SkyOffX, "Slides the picture sideways.", "%.3f");
+        cfg.SkyOffY = Knob("Move up/down##sky", cfg.SkyOffY, -0.5f, 0.5f, Defaults.SkyOffY, "Slides the picture up or down: bring its horizon to the scene's.", "%.3f");
+        bool flip = cfg.SkyFlip; if (ImGui.Checkbox("Mirror##sky", ref flip)) { cfg.SkyFlip = flip; _dirty = true; }
+        ImGui.Spacing(); ImGui.TextDisabled("Matching it");
+        cfg.SkyBright = Knob("Brightness##sky", cfg.SkyBright, 0.2f, 2f, Defaults.SkyBright, "Brightness of the sky picture.");
+        cfg.SkyTemp = Knob("Temperature##sky", cfg.SkyTemp, -1f, 1f, Defaults.SkyTemp, "Cooler or warmer sky.");
+        cfg.SkyBlur = Knob("Soft focus##sky", cfg.SkyBlur, 0f, 1f, Defaults.SkyBlur, "Blurs the sky, as a lens focused on the subject would.");
+        cfg.SkyMatch = Knob("Light the scene##sky", cfg.SkyMatch, 0f, 1f, Defaults.SkyMatch,
+            "Casts the new sky's colour on everything under it, so a sunset sky warms the\ncharacter and a stormy one cools them. The step that stops it looking pasted.");
+        cfg.SkyWrap = Knob("Edge light##sky", cfg.SkyWrap, 0f, 1f, Defaults.SkyWrap, "The sky's light wrapping round the edges of what stands in front of it.");
+    }
+
+    private static readonly (string Name, string Tip, Action<PluginConfig> Set)[] MistPresets =
+    {
+        ("Ground mist", "Morning mist lying on the ground: the far floor sits in it, a figure stands out of it.",
+            c => { c.MistThick = 0.55f; c.MistTop = -0.4f; c.MistFall = 0.8f; c.MistWisps = 0.6f; c.MistScale = 1f; c.MistStretch = 2.5f;
+                   c.MistR = 0.80f; c.MistG = 0.84f; c.MistB = 0.88f; c.MistGlow = 0.5f; c.MistSoften = 0.35f; c.MistSun = 0f; c.MistStart = 0.5f; }),
+        ("Fog bank", "A thick fog that fills the air; things vanish a few metres off.",
+            c => { c.MistThick = 0.8f; c.MistTop = 10f; c.MistWisps = 0.35f; c.MistScale = 1.6f; c.MistStretch = 2f;
+                   c.MistR = 0.74f; c.MistG = 0.77f; c.MistB = 0.80f; c.MistGlow = 0.6f; c.MistSoften = 0.6f; c.MistSun = 0f; c.MistStart = 1f; }),
+        ("Swamp", "Low, greenish, patchy mist over standing water.",
+            c => { c.MistThick = 0.6f; c.MistTop = -0.8f; c.MistFall = 0.6f; c.MistWisps = 0.8f; c.MistScale = 0.8f; c.MistStretch = 3f;
+                   c.MistR = 0.62f; c.MistG = 0.70f; c.MistB = 0.58f; c.MistGlow = 0.35f; c.MistSoften = 0.3f; c.MistSun = 0f; c.MistStart = 0.5f; }),
+        ("Lamplit night", "Dark mist that only shows where light falls in it: every lamp gets a halo.",
+            c => { c.MistThick = 0.6f; c.MistTop = 10f; c.MistWisps = 0.45f; c.MistScale = 1.2f; c.MistStretch = 2f;
+                   c.MistR = 0.10f; c.MistG = 0.12f; c.MistB = 0.17f; c.MistGlow = 1.3f; c.MistSoften = 0.45f; c.MistSun = 0f; c.MistStart = 1f; }),
+        ("Sun through haze", "A warm haze with a low sun glowing through it.",
+            c => { c.MistThick = 0.45f; c.MistTop = 3f; c.MistFall = 2.5f; c.MistWisps = 0.3f; c.MistScale = 2f; c.MistStretch = 2f;
+                   c.MistR = 0.90f; c.MistG = 0.80f; c.MistB = 0.66f; c.MistGlow = 0.4f; c.MistSoften = 0.3f; c.MistSun = 1f; c.MistSunX = 0.78f; c.MistSunY = 0.32f; c.MistStart = 1f; }),
+        ("Haunted", "Cold, drifting wisps close to the ground.",
+            c => { c.MistThick = 0.5f; c.MistTop = -0.2f; c.MistFall = 1.2f; c.MistWisps = 0.95f; c.MistScale = 0.6f; c.MistStretch = 4f;
+                   c.MistR = 0.66f; c.MistG = 0.76f; c.MistB = 0.86f; c.MistGlow = 0.7f; c.MistSoften = 0.4f; c.MistSun = 0f; c.MistStart = 0f; }),
+    };
+
+    private void DrawMistPresets(PluginConfig cfg)
+    {
+        for (int k = 0; k < MistPresets.Length; k++)
+        {
+            if (k > 0 && k % 3 != 0) ImGui.SameLine();
+            if (ImGui.SmallButton(MistPresets[k].Name + "##mist")) { MistPresets[k].Set(cfg); cfg.EnMist = true; if (cfg.MistAmount <= 0f) cfg.MistAmount = 1f; _dirty = true; }
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(MistPresets[k].Tip);
+        }
+        ImGui.Spacing();
+    }
+
+    private static readonly (string Name, float R, float G, float B, float Op, float Gl, float Dry, float Glow)[] LiqMaterials =
+    {
+        ("Fresh blood", 0.42f, 0.01f, 0.02f, 0.75f, 0.85f, 0f, 0f),
+        ("Dried blood", 0.50f, 0.05f, 0.04f, 0.90f, 0.30f, 0.75f, 0f),
+        ("Water", 0.86f, 0.93f, 1.00f, 0.05f, 0.95f, 0f, 0f),
+        ("Sweat", 0.95f, 0.90f, 0.80f, 0.02f, 0.80f, 0f, 0f),
+        ("Saliva", 0.92f, 0.95f, 1.00f, 0.10f, 1.00f, 0f, 0f),
+        ("Black ichor", 0.05f, 0.03f, 0.06f, 0.95f, 0.95f, 0f, 0f),
+        ("Slime", 0.45f, 0.85f, 0.20f, 0.35f, 1.00f, 0f, 0.12f),
+        ("Aether", 0.35f, 0.80f, 1.00f, 0.25f, 0.90f, 0f, 0.9f),
+        ("Lava", 1.00f, 0.38f, 0.06f, 1.00f, 0.45f, 0f, 1.0f),
+        ("Mud", 0.34f, 0.25f, 0.17f, 1.00f, 0.25f, 0.3f, 0f),
+        ("Honey", 0.92f, 0.58f, 0.10f, 0.40f, 1.00f, 0f, 0f),
+        ("Ink", 0.06f, 0.08f, 0.22f, 0.90f, 0.60f, 0f, 0f),
+        ("Milk", 0.97f, 0.96f, 0.92f, 0.90f, 0.70f, 0f, 0f),
+        ("Paint (your colour)", -1f, -1f, -1f, 1.00f, 0.50f, 0f, 0f),
+    };
+
+    private static readonly (string Name, float Coat, float Spl, float Drips, float Spray, float Run, float Size, float Spread)[] LiqPatterns =
+    {
+        ("Splattered", 0f, 0.5f, 0.35f, 0.35f, 0.45f, 0.45f, 1.5f),
+        ("Dripping", 0f, 0.15f, 0.85f, 0.1f, 0.8f, 0.4f, 1.5f),
+        ("Soaked", 0.75f, 0.1f, 0.6f, 0f, 0.6f, 0.5f, 1.5f),
+        ("Fine spray", 0f, 0.12f, 0.1f, 0.9f, 0.3f, 0.35f, 1.5f),
+        ("Wound", 0.35f, 0.5f, 0.7f, 0.4f, 0.7f, 0.35f, 0.25f),
+        ("Only what I paint", 0f, 0f, 0f, 0f, 0.5f, 0.45f, 1.5f),
+    };
+
+    private static readonly Dictionary<string, System.Reflection.PropertyInfo> _liqProps = new();
+    private static System.Reflection.PropertyInfo LiqProp(int n, string key)
+    {
+        string name = key.StartsWith("En") || key.StartsWith("Zone") ? key + n : "Liq" + n + key;
+        if (!_liqProps.TryGetValue(name, out var pi))
+            _liqProps[name] = pi = typeof(PluginConfig).GetProperty(name) ?? throw new InvalidOperationException(name);
+        return pi;
+    }
+    private static float LiqF(PluginConfig c, int n, string k) => (float)LiqProp(n, k).GetValue(c)!;
+    private static void LiqSet(PluginConfig c, int n, string k, object v) => LiqProp(n, k).SetValue(c, v);
+
+    private float LiqKnob(PluginConfig cfg, int n, string key, string label, float min, float max, string tip, string fmt = "%.2f")
+    {
+        float v = LiqF(cfg, n, key);
+        float nv = Knob(label + "##liq" + n, v, min, max, LiqF(Defaults, n, key), tip, fmt);
+        if (nv != v) LiqSet(cfg, n, key, nv);
+        return nv;
+    }
+
+    private int _paintClearArmed;
+    private string _brushFilter = "";
+    private string _brushPack = "";
+    private bool _brushBusy;
+    private string _brushStatus = "";
+    private List<string>? _brushFound;
+    private DateTime _brushLooked = DateTime.MinValue;
+
+    private void DrawBrushPanel(PluginConfig cfg, int target)
+    {
+        var (dabs, tips) = LiveOverlay.PaintTargetGet(cfg, target);
+        bool painting = cfg.PaintingTarget == target;
+        if (painting) ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.30f, 0.62f, 0.34f, 1f));
+        if (ImGui.Button((painting ? "Painting\u2026 (Esc to finish)" : "Paint it on") + "##paint" + target, new Vector2(200f, 0)))
+        {
+            cfg.PaintingTarget = painting ? 0 : target;
+            if (!painting) { cfg.PlacingText = 0; cfg.PlacingMask = 0; cfg.PickingLiqPoint = 0; }
+            _dirty = true;
+        }
+        if (painting) ImGui.PopStyleColor();
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(
+            "Paint onto the shot with the brush below, exactly where you want it.\n" +
+            "Left drag paints, right drag erases, the mouse wheel sizes the brush and\n" +
+            "Ctrl+Z takes back the last stroke. While this is on, the mouse belongs to the\n" +
+            "brush rather than to the gpose camera; Escape gives it back.");
+        int strokes = Painting.StrokeCount(dabs);
+        if (strokes > 0)
+        {
+            ImGui.SameLine();
+            if (ImGui.SmallButton("Undo stroke##paint" + target)) { LiveOverlay.PaintTargetSet(cfg, target, Painting.UndoStroke(dabs), tips); _dirty = true; }
+            ImGui.SameLine();
+            bool armed = _paintClearArmed == target;
+            if (ImGui.SmallButton((armed ? "Really clear?" : "Clear painting") + "##paintclr" + target))
+            {
+                if (armed) { LiveOverlay.PaintTargetSet(cfg, target, Array.Empty<float>(), Array.Empty<string>()); _paintClearArmed = 0; _dirty = true; }
+                else _paintClearArmed = target;
+            }
+            if (!ImGui.IsItemHovered() && armed && ImGui.IsMouseClicked(ImGuiMouseButton.Left)) _paintClearArmed = 0;
+            ImGui.SameLine();
+            float used = Painting.Used(dabs);
+            if (used >= 1f) ImGui.TextColored(new Vector4(1f, 0.55f, 0.35f, 1f), $"{strokes} strokes, full");
+            else ImGui.TextDisabled($"{strokes} stroke{(strokes == 1 ? "" : "s")}, {used * 100f:0}% full");
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(
+                "How much of this painting's room the strokes use. When it is full a new stroke\n" +
+                "stops where the room runs out; nothing already painted is ever removed.\n" +
+                "Undo or clear strokes to make room. Dense brushes (low spacing) use it fastest.");
+        }
+
+        DrawBrushPicker(cfg, target);
+        cfg.PaintBrush = Knob("Brush size##paint" + target, cfg.PaintBrush, 0.002f, 0.6f, Defaults.PaintBrush,
+            "The brush's size as a share of the frame's height. The mouse wheel changes it\nwhile painting.", "%.3f");
+        cfg.PaintFlow = Knob("Flow##paint" + target, cfg.PaintFlow, 0.02f, 1f, Defaults.PaintFlow,
+            "How much each stamp lays down. Low flow builds up gradually as you go over it.");
+        cfg.PaintSpacing = Knob("Spacing##paint" + target, cfg.PaintSpacing, 0.1f, 4f, Defaults.PaintSpacing,
+            "Times the brush's own spacing between stamps. Lower for a continuous stroke,\nhigher to lay separate stamps (leaves, lights, stars).", "%.2f");
+        if (target >= 3)
+        {
+            var pc = ColorPick("Brush colour##paint" + target, new Vector3(cfg.PaintR, cfg.PaintG, cfg.PaintB), new Vector3(Defaults.PaintR, Defaults.PaintG, Defaults.PaintB));
+            cfg.PaintR = pc.X; cfg.PaintG = pc.Y; cfg.PaintB = pc.Z;
+            DrawSwatches(cfg, target);
+        }
+    }
+
+    private List<(string Name, List<(string Name, float R, float G, float B)> Colours)>? _swatchBooks;
+    private int _swatchBook;
+    private static readonly (string Name, float R, float G, float B)[] BuiltInSwatches =
+    {
+        ("Cloud white", 0.95f, 0.95f, 1f), ("Warm cloud", 1f, 0.86f, 0.76f), ("Dusk pink", 0.95f, 0.6f, 0.65f), ("Storm grey", 0.45f, 0.48f, 0.55f),
+        ("Aurora green", 0.2f, 1f, 0.55f), ("Aurora violet", 0.6f, 0.3f, 1f), ("Sky blue", 0.45f, 0.65f, 0.95f), ("Sunset orange", 1f, 0.55f, 0.2f),
+        ("Grass", 0.22f, 0.36f, 0.13f), ("Sunlit grass", 0.5f, 0.6f, 0.22f), ("Dark leaf", 0.08f, 0.16f, 0.07f), ("Bark", 0.3f, 0.2f, 0.13f),
+        ("Fresh blood", 0.42f, 0.01f, 0.02f), ("Ember", 1f, 0.42f, 0.08f), ("Aether", 0.35f, 0.8f, 1f), ("Shadow", 0.05f, 0.05f, 0.08f),
+    };
+
+    private void DrawSwatchBooksLoad()
+    {
+        if (_swatchBooks != null) return;
+        _swatchBooks = new() { ("For painting", BuiltInSwatches.ToList()) };
+        foreach (var f in GradePresets.PhotoshopPresetFiles("Required", ".aco").Concat(GradePresets.PhotoshopPresetFiles(System.IO.Path.Combine("Presets", "Color Swatches"), ".aco")))
+        {
+            try
+            {
+                var l = GradePresets.ReadAco(System.IO.File.ReadAllBytes(f));
+                if (l.Count > 0) _swatchBooks.Add((System.IO.Path.GetFileNameWithoutExtension(f), l));
+            }
+            catch { }
+        }
+        try { foreach (var (n, l) in KritaResources.Palettes()) _swatchBooks.Add((n + " (Krita)", l)); } catch { }
+    }
+
+    private void DrawSwatches(PluginConfig cfg, int target)
+    {
+        DrawSwatchBooksLoad();
+        ImGui.TextUnformatted("Swatches"); ImGui.SameLine(110f); ImGui.PushItemWidth(-1f);
+        _swatchBook = Math.Clamp(_swatchBook, 0, _swatchBooks!.Count - 1);
+        if (ImGui.BeginCombo("##swbook" + target, _swatchBooks[_swatchBook].Name))
+        {
+            for (int k = 0; k < _swatchBooks.Count; k++) if (ImGui.Selectable(_swatchBooks[k].Name + "##swb" + k, k == _swatchBook)) _swatchBook = k;
+            ImGui.EndCombo();
+        }
+        ImGui.PopItemWidth();
+        var book = _swatchBooks[_swatchBook].Colours;
+        ImGui.BeginChild("##swatches" + target, new Vector2(0f, Math.Min(120f, 22f * ((book.Count + 15) / 16) + 6f)), false);
+        for (int i = 0; i < book.Count; i++)
+        {
+            var (n, r, g, b) = book[i];
+            if (i % 16 != 0) ImGui.SameLine(0f, 3f);
+            if (ImGui.ColorButton((n.Length > 0 ? n : "#" + i) + "##sw" + i, new Vector4(r, g, b, 1f), ImGuiColorEditFlags.NoAlpha, new Vector2(18f, 18f)))
+            { cfg.PaintR = r; cfg.PaintG = g; cfg.PaintB = b; _dirty = true; }
+        }
+        ImGui.EndChild();
+    }
+
+    private void DrawBrushPicker(PluginConfig cfg, int target)
+    {
+        var cur = BrushLibrary.Find(cfg.PaintTipKey) ?? BrushLibrary.Find(BrushLibrary.RoundKey)!;
+        ImGui.TextUnformatted("Brush"); ImGui.SameLine(110f);
+        TipThumb(cur, 34f);
+        ImGui.SameLine();
+        if (ImGui.Button(cur.Name + "  \u25be##brushpick" + target)) ImGui.OpenPopup("##brushes" + target);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(cur.Pack + (cur.Pack == "Built in" ? "" : "\n" +
+            $"spacing {cur.Spacing:0.##}, scatter {cur.Scatter:0.##}, size jitter {cur.SizeJitter:0.##}, angle jitter {cur.AngleJitter:0.##}" +
+            (cur.Follow ? ", follows the stroke" : "")));
+        ImGui.SetNextWindowSizeConstraints(new Vector2(520f, 200f), new Vector2(760f, 640f));
+        if (ImGui.BeginPopup("##brushes" + target))
+        {
+            DrawBrushImport();
+            ImGui.Separator();
+            var packs = BrushLibrary.Packs.ToList();
+            ImGui.PushItemWidth(220f);
+            if (ImGui.BeginCombo("##brushpack" + target, _brushPack.Length == 0 ? "All sets" : _brushPack))
+            {
+                if (ImGui.Selectable("All sets", _brushPack.Length == 0)) _brushPack = "";
+                foreach (var pk in packs) if (ImGui.Selectable(pk, pk == _brushPack)) _brushPack = pk;
+                ImGui.EndCombo();
+            }
+            ImGui.SameLine();
+            ImGui.InputTextWithHint("##brushfind" + target, "Search brushes", ref _brushFilter, 64);
+            ImGui.PopItemWidth();
+            if (_brushPack.Length > 0 && _brushPack != "Built in")
+            {
+                ImGui.SameLine();
+                if (ImGui.SmallButton("Remove set##brushrm")) { BrushLibrary.RemovePack(_brushPack); _brushPack = ""; }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Forget this set. Paintings that used it keep their strokes and paint them round.");
+            }
+            ImGui.BeginChild("##brushgrid" + target, new Vector2(0f, 420f), false);
+            float cell = 64f, avail = ImGui.GetContentRegionAvail().X;
+            int cols = Math.Max(1, (int)(avail / (cell + 8f)));
+            int k = 0;
+            foreach (var e in BrushLibrary.All)
+            {
+                if (e.Hidden) continue;
+                if (_brushPack.Length > 0 && e.Pack != _brushPack) continue;
+                if (_brushFilter.Length > 0 && !e.Name.Contains(_brushFilter, StringComparison.OrdinalIgnoreCase)
+                    && !e.Pack.Contains(_brushFilter, StringComparison.OrdinalIgnoreCase)) continue;
+                if (k % cols != 0) ImGui.SameLine();
+                k++;
+                ImGui.BeginGroup();
+                var pos = ImGui.GetCursorScreenPos();
+                bool sel = e.Key == cfg.PaintTipKey;
+                if (ImGui.InvisibleButton("##b" + e.Key, new Vector2(cell, cell))) { cfg.PaintTipKey = e.Key; _dirty = true; ImGui.CloseCurrentPopup(); }
+                bool hov = ImGui.IsItemHovered();
+                var dl = ImGui.GetWindowDrawList();
+                dl.AddRectFilled(pos, pos + new Vector2(cell, cell), ImGui.GetColorU32(sel ? new Vector4(0.22f, 0.40f, 0.26f, 1f) : hov ? new Vector4(0.24f, 0.24f, 0.28f, 1f) : new Vector4(0.12f, 0.12f, 0.14f, 1f)), 4f);
+                DrawTipInto(dl, e, pos + new Vector2(4f, 4f), cell - 8f);
+                if (hov) ImGui.SetTooltip(e.Name + "\n" + e.Pack + (e.Frames is { Count: > 1 } ? $"\n{e.Frames.Count} tips, chosen {(e.FrameMode == "angular" ? "by the stroke's direction" : e.FrameMode == "incremental" ? "in turn" : "at random")} each stamp" : ""));
+                ImGui.EndGroup();
+            }
+            if (k == 0) ImGui.TextDisabled("No brushes match.");
+            ImGui.EndChild();
+            ImGui.EndPopup();
+        }
+    }
+
+    private void TipThumb(BrushLibrary.Entry e, float size)
+    {
+        var pos = ImGui.GetCursorScreenPos();
+        ImGui.Dummy(new Vector2(size, size));
+        var dl = ImGui.GetWindowDrawList();
+        dl.AddRectFilled(pos, pos + new Vector2(size, size), ImGui.GetColorU32(new Vector4(0.12f, 0.12f, 0.14f, 1f)), 3f);
+        DrawTipInto(dl, e, pos + new Vector2(2f, 2f), size - 4f);
+    }
+
+    private static void DrawTipInto(ImDrawListPtr dl, BrushLibrary.Entry e, Vector2 at, float size)
+    {
+        // Off screen in a scrolled grid: nothing to load.
+        if (!ImGui.IsRectVisible(at, at + new Vector2(size, size))) return;
+        string file = BrushLibrary.ThumbFile(e.Key);
+        if (file.Length == 0)
+        {
+            // The built-in rounds are drawn, not loaded.
+            var c = at + new Vector2(size, size) * 0.5f;
+            uint white = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 1f));
+            if (e.Key == BrushLibrary.SoftKey)
+                for (int i = 6; i >= 1; i--) dl.AddCircleFilled(c, size * 0.45f * i / 6f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.16f)), 24);
+            else dl.AddCircleFilled(c, size * 0.42f, white, 24);
+            return;
+        }
+        try
+        {
+            var wrap = Services.TextureProvider.GetFromFile(file).GetWrapOrDefault();
+            if (wrap == null) return;
+            float w = e.W, h = e.H, s = size / Math.Max(w, h);
+            var off = new Vector2((size - w * s) * 0.5f, (size - h * s) * 0.5f);
+            dl.AddImage(wrap.Handle, at + off, at + off + new Vector2(w * s, h * s));
+        }
+        catch { }
+    }
+
+    // Bringing brushes in: whatever is in Downloads or Photoshop's own preset folders, one
+    private void DrawBrushImport()
+    {
+        if ((DateTime.UtcNow - _brushLooked).TotalSeconds > 5 || _brushFound == null)
+        {
+            _brushLooked = DateTime.UtcNow;
+            _brushFound = BrushLibrary.FindCandidates();
+        }
+        ImGui.TextUnformatted("Your brushes");
+        ImGui.SameLine();
+        ImGui.TextDisabled("(.abr from Photoshop, .brushset from Procreate, Krita's .bundle / .gbr / .gih, or any .png; kept in your config, never shared)");
+        if (_brushBusy) ImGui.TextDisabled("Importing\u2026");
+        else
+        {
+            if (ImGui.SmallButton("Import a brush file\u2026##brimp"))
+                _dialogs.OpenFileDialog("Choose brushes (.abr, .brushset, Krita .bundle / .gbr / .gih, or a .png to use as one)", "Brushes{.abr,.brushset,.brush,.bundle,.gbr,.gih,.png}", (ok, path) =>
+                {
+                    if (ok && !string.IsNullOrWhiteSpace(path)) ImportBrushes(new List<string> { path });
+                });
+            if (_brushFound.Count > 0)
+            {
+                ImGui.SameLine();
+                if (ImGui.SmallButton($"Import all {_brushFound.Count} found##brall")) ImportBrushes(_brushFound.ToList());
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip(string.Join("\n", _brushFound.Select(System.IO.Path.GetFileName)));
+                foreach (var f in _brushFound.Take(8))
+                {
+                    if (ImGui.SmallButton("+ " + BrushLibrary.PackName(f) + "##brf" + f)) ImportBrushes(new List<string> { f });
+                    if (ImGui.IsItemHovered()) ImGui.SetTooltip(f);
+                    ImGui.SameLine();
+                }
+                ImGui.NewLine();
+            }
+        }
+        if (_brushStatus.Length > 0) ImGui.TextDisabled(_brushStatus);
+    }
+
+    private void ImportBrushes(List<string> files)
+    {
+        if (_brushBusy) return;
+        _brushBusy = true;
+        _brushStatus = "";
+        System.Threading.Tasks.Task.Run(() =>
+        {
+            var msgs = new List<string>();
+            foreach (var f in files)
+            {
+                var (_, msg, _) = BrushLibrary.Import(f);
+                msgs.Add(msg);
+            }
+            _brushStatus = string.Join("\n", msgs.Take(6)) + (msgs.Count > 6 ? $"\n\u2026and {msgs.Count - 6} more." : "");
+            _brushFound = null;
+            _brushBusy = false;
+        });
+    }
+
+    private static readonly string[] PaintBlends = { "Normal", "Light (add)", "Screen", "Multiply" };
+
+    private void DrawPaintLayer(PluginConfig cfg, int n)
+    {
+        int target = n + 2;
+        var (dabs, _) = LiveOverlay.PaintTargetGet(cfg, target);
+        bool en = n == 1 ? cfg.EnPaint1 : cfg.EnPaint2;
+        using var grp = GroupEn("Paint layer " + n, en && dabs.Length > 0, en, v => { if (n == 1) cfg.EnPaint1 = v; else cfg.EnPaint2 = v; });
+        if (!grp.Show) return;
+        ImGui.TextDisabled("Brushwork in colour, painted onto the shot: clouds and aurora in the sky\n" +
+                           "behind the character, grass at their feet, light, smoke, anything your\n" +
+                           "brushes draw. It can stand at a depth, so the character is in front of it.");
+        DrawBrushPanel(cfg, target);
+
+        ImGui.Spacing(); ImGui.TextDisabled("The layer");
+        float Get(string k) => (float)typeof(PluginConfig).GetProperty("Paint" + n + k)!.GetValue(cfg)!;
+        void Set(string k, object v) => typeof(PluginConfig).GetProperty("Paint" + n + k)!.SetValue(cfg, v);
+        float Def(string k) => (float)typeof(PluginConfig).GetProperty("Paint" + n + k)!.GetValue(Defaults)!;
+        float K(string k, string label, float min, float max, string tip, string fmt = "%.2f")
+        {
+            float v = Get(k), nv = Knob(label + "##pl" + n, v, min, max, Def(k), tip, fmt);
+            if (nv != v) Set(k, nv);
+            return nv;
+        }
+        K("Opacity", "Opacity", 0f, 1f, "How strongly the layer shows.");
+        float depth = K("Depth", "Stands at depth", 0f, 1f,
+            "How far into the scene the layer stands. 0 is in front of everything. Higher puts\n" +
+            "it behind whatever is nearer than that: paint the sky and set it far, and the\n" +
+            "character stands in front of it; paint grass and set it just in front of them.", "%.3f");
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Front##pld" + n)) Set("Depth", 0f);
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Behind them##pld" + n)) Set("Depth", Math.Max(cfg.WetDepth, 0.02f));
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Just past the subject's depth (the same split the subject effects use).");
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Sky##pld" + n)) Set("Depth", 0.97f);
+        if (depth > 0f) K("DepthSoft", "  Edge softness", 0.0005f, 0.1f, "How softly the layer gives way to what is in front of it.", "%.4f");
+        int blend = (int)typeof(PluginConfig).GetProperty("Paint" + n + "Blend")!.GetValue(cfg)!;
+        ImGui.TextUnformatted("Blend"); ImGui.SameLine(110f); ImGui.PushItemWidth(200f);
+        if (ImGui.BeginCombo("##plblend" + n, PaintBlends[Math.Clamp(blend, 0, 3)]))
+        {
+            for (int k = 0; k < PaintBlends.Length; k++)
+                if (ImGui.Selectable(PaintBlends[k], k == blend)) { Set("Blend", k); _dirty = true; }
+            ImGui.EndCombo();
+        }
+        ImGui.PopItemWidth();
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Light adds to what is behind: aurora, glows, lamps, magic. Multiply darkens: shadows, stains.");
+        float glow = K("Glow", "Glow", 0f, 2f, "A soft halo of the layer's own colour around what is painted.");
+        if (glow > 0f) K("GlowSize", "  Glow size", 0f, 1f, "How far the halo spreads.");
+        K("Soften", "Soften", 0f, 1f, "Sees the layer slightly out of focus: painted detail sits back into a soft background.");
+        bool inScene = (bool)typeof(PluginConfig).GetProperty("Paint" + n + "InScene")!.GetValue(cfg)!;
+        if (ImGui.Checkbox("Takes the picture's effects##plin" + n, ref inScene)) { Set("InScene", inScene); _dirty = true; }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(
+            "On: painted into the scene, so mist, fog, the grade, bloom and every other effect\n" +
+            "treat it as part of the shot. Off: laid over the finished picture, untouched.");
+    }
+
+    private void DrawLiquid(PluginConfig cfg, int n)
+    {
+        bool en = (bool)LiqProp(n, "EnLiq").GetValue(cfg)!;
+        float amt = LiqF(cfg, n, "Amount");
+        using var grp = GroupEn("Liquid " + n, en && amt > 0f, en, v => LiqSet(cfg, n, "EnLiq", v),
+                                zoneGet: () => (int)LiqProp(n, "ZoneLiq").GetValue(cfg)!,
+                                zoneSet: v => LiqSet(cfg, n, "ZoneLiq", v));
+        if (!grp.Show) return;
+        ImGui.TextDisabled("Blood, water, paint, slime... on the character, the scene or the lens.\n" +
+                           "Pick what it is and where it lies, then tune.");
+
+        ImGui.TextUnformatted("Material"); ImGui.SameLine(110f); ImGui.PushItemWidth(-1f);
+        if (ImGui.BeginCombo("##liqmat" + n, "Choose\u2026"))
+        {
+            foreach (var m in LiqMaterials)
+                if (ImGui.Selectable(m.Name + "##lm" + n))
+                {
+                    if (m.R >= 0f) { LiqSet(cfg, n, "R", m.R); LiqSet(cfg, n, "G", m.G); LiqSet(cfg, n, "B", m.B); }
+                    LiqSet(cfg, n, "Opacity", m.Op); LiqSet(cfg, n, "Gloss", m.Gl);
+                    LiqSet(cfg, n, "Dry", m.Dry); LiqSet(cfg, n, "Glow", m.Glow);
+                    _dirty = true;
+                }
+            ImGui.EndCombo();
+        }
+        ImGui.PopItemWidth();
+        var col = ColorPick("Colour##liq" + n, new Vector3(LiqF(cfg, n, "R"), LiqF(cfg, n, "G"), LiqF(cfg, n, "B")),
+                            new Vector3(LiqF(Defaults, n, "R"), LiqF(Defaults, n, "G"), LiqF(Defaults, n, "B")));
+        LiqSet(cfg, n, "R", col.X); LiqSet(cfg, n, "G", col.Y); LiqSet(cfg, n, "B", col.Z);
+
+        ImGui.Spacing();
+        bool lens = (bool)LiqProp(n, "OnLens").GetValue(cfg)!;
+        bool atPoint = (bool)LiqProp(n, "AtPoint").GetValue(cfg)!;
+        int zone = (int)LiqProp(n, "ZoneLiq").GetValue(cfg)!;
+        int mode = lens ? 3 : atPoint ? 1 : (zone & 7) == 2 ? 0 : (zone & 7) == 7 ? 2 : -1;
+        ImGui.TextUnformatted("Lies on"); ImGui.SameLine(110f);
+        string[] modes = { "The character", "One surface", "Everything", "The lens" };
+        string[] modeTips =
+        {
+            "On the character: whatever stands within reach of a point on them (the middle\nof the frame until you pick one), so it stops at their outline instead of\nspilling onto what is behind them.",
+            "On whatever is under one point you pick -- a wound, a cheek, a wall -- and\nnothing in front of it or behind it, at any distance.",
+            "On everything it lands on: the character and the scene behind, walls and floor.",
+            "On the camera: over everything, out of focus, bending the picture behind it.",
+        };
+        for (int m = 0; m < 4; m++)
+        {
+            if (m > 0) ImGui.SameLine();
+            if (ImGui.RadioButton(modes[m] + "##liqon" + n, mode == m))
+            {
+                LiqSet(cfg, n, "OnLens", m == 3);
+                LiqSet(cfg, n, "AtPoint", m == 1);
+                if (m == 0) LiqSet(cfg, n, "ZoneLiq", (zone & ~7) | 2);
+                if (m == 2) LiqSet(cfg, n, "ZoneLiq", (zone & ~7) | 7);
+                _dirty = true;
+            }
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(modeTips[m]);
+        }
+        if (mode == -1) ImGui.TextDisabled("              (set by the zone buttons on the header)");
+        lens = (bool)LiqProp(n, "OnLens").GetValue(cfg)!;
+        atPoint = (bool)LiqProp(n, "AtPoint").GetValue(cfg)!;
+        if (!lens)
+        {
+            if (mode == -1)
+                LiqKnob(cfg, n, "Depth", "Subject depth", 0.02f, 0.4f,
+                    "How near a pixel must be to count as the subject, for the zone buttons' mix.", "%.3f");
+            if (mode == 0)
+            {
+                bool picking = cfg.PickingLiqPoint == n;
+                if (ImGui.Button((picking ? "Click on the shot\u2026" : "Pick the character") + "##liqpickc" + n, new Vector2(150f, 0)))
+                {
+                    cfg.PickingLiqPoint = picking ? 0 : n;
+                    if (!picking) { cfg.PaintingTarget = 0; cfg.PlacingText = 0; cfg.PlacingMask = 0; }
+                    _dirty = true;
+                }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Click once on the character. Until you do, the nearest thing in the\nmiddle of the frame is taken to be them.");
+                ImGui.SameLine();
+                if ((bool)LiqProp(n, "Picked").GetValue(cfg)!)
+                {
+                    if (ImGui.SmallButton("Back to automatic##liqauto" + n)) { LiqSet(cfg, n, "Picked", false); _dirty = true; }
+                    if (ImGui.IsItemHovered()) ImGui.SetTooltip("Forget the picked point: the nearest thing in the middle of the frame is the character again.");
+                }
+                else ImGui.TextDisabled("automatic");
+                float around = LiqF(cfg, n, "Around");
+                float na = Knob("Reach##liqar" + n, around * 100f, 5f, 100f, LiqF(Defaults, n, "Around") * 100f,
+                    "How far in front of and behind that point still counts as the character, as a\nshare of their distance from the camera. Raise it for arms held out, horns, a\ncape; lower it if the floor or the wall behind joins in. Show where helps.", "%.0f%%") / 100f;
+                if (na != around) LiqSet(cfg, n, "Around", na);
+            }
+            LiqKnob(cfg, n, "Stick", "Stick to surface", 0f, 1f,
+                "Keeps painted liquid on the surface under the brush's centre: blood on a wall\nright beside the character stays off them, a drip ends where the body does.\n0 (off) paints everything under the brush; higher is stricter. On the\ncharacter it is not needed: their outline is the limit there.");
+            if (atPoint)
+            {
+                bool picking = cfg.PickingLiqPoint == n;
+                if (ImGui.Button((picking ? "Click on the shot\u2026" : "Pick the point") + "##liqpick" + n, new Vector2(150f, 0)))
+                {
+                    cfg.PickingLiqPoint = picking ? 0 : n;
+                    if (!picking) { cfg.PaintingTarget = 0; cfg.PlacingText = 0; cfg.PlacingMask = 0; }
+                    _dirty = true;
+                }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Click once on the shot: the liquid gathers round that point, on that surface.");
+                LiqKnob(cfg, n, "FocusX", "  Point X", 0f, 1f, "Where it lies, across the frame.", "%.3f");
+                LiqKnob(cfg, n, "FocusY", "  Point Y", 0f, 1f, "Where it lies, down the frame.", "%.3f");
+            }
+            bool show = (bool)LiqProp(n, "ShowWhere").GetValue(cfg)!;
+            if (ImGui.Checkbox("Show where it can go##liq" + n, ref show)) { LiqSet(cfg, n, "ShowWhere", show); _dirty = true; }
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Tints green everywhere this liquid is allowed, while you tune it.\nNot saved in a look.");
+        }
+
+        ImGui.Spacing();
+        ImGui.TextUnformatted("Pattern"); ImGui.SameLine(110f); ImGui.PushItemWidth(-1f);
+        if (ImGui.BeginCombo("##liqpat" + n, "Choose\u2026"))
+        {
+            foreach (var pt in LiqPatterns)
+                if (ImGui.Selectable(pt.Name + "##lp" + n))
+                {
+                    LiqSet(cfg, n, "Coat", pt.Coat); LiqSet(cfg, n, "Splatter", pt.Spl); LiqSet(cfg, n, "Drips", pt.Drips);
+                    LiqSet(cfg, n, "Spray", pt.Spray); LiqSet(cfg, n, "RunLength", pt.Run); LiqSet(cfg, n, "Size", pt.Size);
+                    LiqSet(cfg, n, "Spread", pt.Spread);
+                    _dirty = true;
+                }
+            ImGui.EndCombo();
+        }
+        ImGui.PopItemWidth();
+        if (ImGui.SmallButton("Re-roll##liq" + n)) { LiqSet(cfg, n, "Seed", LiqF(cfg, n, "Seed") + 1f); _dirty = true; }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Same pattern, laid out differently.");
+        ImGui.SameLine();
+        bool wipeArmed = _liqWipeArmed == n;
+        if (ImGui.SmallButton((wipeArmed ? "Really wipe it all?" : "Wipe clean") + "##liqwipe" + n))
+        {
+            if (wipeArmed)
+            {
+                foreach (var k in new[] { "Coat", "Splatter", "Drips", "Spray" }) LiqSet(cfg, n, k, 0f);
+                LiveOverlay.PaintTargetSet(cfg, n, Array.Empty<float>(), Array.Empty<string>());
+                _liqWipeArmed = 0;
+                _dirty = true;
+            }
+            else _liqWipeArmed = n;
+        }
+        if (!ImGui.IsItemHovered() && wipeArmed && ImGui.IsMouseClicked(ImGuiMouseButton.Left)) _liqWipeArmed = 0;
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Removes every drop of this liquid: the pattern and everything painted.\nThe material stays, ready to paint again.");
+        LiqKnob(cfg, n, "Splatter", "Splatter", 0f, 1f, "Impacts: splats with lobed edges and the droplets they throw.");
+        LiqKnob(cfg, n, "Drips", "Drips", 0f, 1f, "Runs coming down from the splats and from above, each ending in a drop.");
+        if (LiqF(cfg, n, "Drips") > 0f)
+            LiqKnob(cfg, n, "RunLength", "  Drip length", 0f, 1f, "Thick liquid stops short; runny liquid runs far.");
+        LiqKnob(cfg, n, "Coat", "Coat", 0f, 1f, "A sheet of it, with a ragged edge: soaked, smeared, covered.");
+        LiqKnob(cfg, n, "Spray", "Spray", 0f, 1f, "A fine mist of droplets, too small to see as shapes.");
+        LiqKnob(cfg, n, "Size", "Size", 0f, 1f, "How big the splats, drips and patches are.");
+        float spread = LiqKnob(cfg, n, "Spread", "Spread", 0.05f, 1.5f,
+            "How far from its centre it reaches, in frame heights. At the top it is\neverywhere; lower gathers it round one point, a wound or an impact.");
+        if (spread < 1.5f && !atPoint)
+        {
+            LiqKnob(cfg, n, "FocusX", "  Centre X", 0f, 1f, "Where it gathers, across the frame.", "%.3f");
+            LiqKnob(cfg, n, "FocusY", "  Centre Y", 0f, 1f, "Where it gathers, down the frame.", "%.3f");
+        }
+
+        ImGui.Spacing(); ImGui.TextDisabled("Painted by hand");
+        DrawBrushPanel(cfg, n);
+        if (((float[])LiqProp(n, "Paint").GetValue(cfg)!).Length > 0)
+        {
+            LiqKnob(cfg, n, "PaintDrips", "Drips from paint", 0f, 1f, "Runs coming down from what you painted, each ending in a drop.");
+            if (LiqF(cfg, n, "PaintDrips") > 0f)
+                LiqKnob(cfg, n, "PaintRun", "  Drip length", 0f, 1f, "How far they run before they stop.");
+        }
+
+        ImGui.Spacing(); ImGui.TextDisabled("How it looks");
+        LiqKnob(cfg, n, "Amount", "Amount", 0f, 1f, "Overall strength.");
+        LiqKnob(cfg, n, "Opacity", "Body", 0f, 1f,
+            "0 is a clear film that only tints what is under it, deeper where it is\nthicker. 1 hides it completely, as paint or mud does.");
+        LiqKnob(cfg, n, "Gloss", "Gloss", 0f, 1f, "How wet it looks: the highlights on every drop, and the surroundings in it.");
+        LiqKnob(cfg, n, "Dry", "Dried", 0f, 1f, "Old rather than fresh: darker, browner, matte, with a darker ring at the edge.");
+        LiqKnob(cfg, n, "Thickness", "Thickness", 0f, 1f, "How far each drop stands up from the surface: flat stains low, beads high.");
+        LiqKnob(cfg, n, "Glow", "Glow", 0f, 2f, "It gives off light of its own colour: aether, lava, something magical.");
+    }
+
+    private int _liqWipeArmed;
+
     private bool Group(string title, bool active, bool open = false)
     {
         if (_filter != FilterMode.None && !MatchesFilter(title)) return false;
@@ -3066,21 +4844,19 @@ public sealed class MainWindow : Window, IDisposable
                               Func<int>? zoneGet = null, Action<int>? zoneSet = null, bool maskOnly = false)
     {
         if (_filter != FilterMode.None && !MatchesFilter(title))
-            return new GroupScope(false, null);
+            return new GroupScope(false, null, default);
 
-        var e = enabled;
-        if (ImGui.Checkbox("##en" + title, ref e)) { setEnabled(e); _dirty = true; }
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Enable / bypass this group");
-        ImGui.SameLine();
-        if (zoneGet != null && zoneSet != null)
-        {
-            if (maskOnly) MaskToggles(title, zoneGet, zoneSet);
-            else ZoneToggles(title, zoneGet, zoneSet);
-        }
+        var card = Theme.BeginCard(title);
+        bool dirtyBefore = _dirty;
+        _dirty = false;
         bool pinned = Plugin.Config.Pinned.Contains(title);
-        var flags = (open || _filter != FilterMode.None) ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None;
-        string label = (pinned ? "★ " : "") + (active ? title + "   ●" : title);
-        bool show = ImGui.CollapsingHeader(label + "###" + title, flags);
+        var flags = ((open || _filter != FilterMode.None) ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None)
+                    | ImGuiTreeNodeFlags.AllowItemOverlap;
+        string label = (pinned ? "\u2605 " : "") + title;
+        bool show;
+        using (ImRaii.PushColor(ImGuiCol.Header, new Vector4(0f)))
+        using (ImRaii.PushColor(ImGuiCol.Text, active ? Theme.S.OnSurface : Theme.A(Theme.S.OnSurface, 0.82f)))
+            show = ImGui.CollapsingHeader(label + "###" + title, flags);
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
         {
             if (pinned) Plugin.Config.Pinned.Remove(title); else Plugin.Config.Pinned.Add(title);
@@ -3088,7 +4864,26 @@ public sealed class MainWindow : Window, IDisposable
         }
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(pinned ? "Right-click: unpin from Favorites" : "Right-click: pin to Favorites");
-        return new GroupScope(show, show ? (IDisposable?)ImRaii.PushId(title) : null);
+        var hmin = ImGui.GetItemRectMin();
+        float hh = ImGui.GetItemRectSize().Y;
+        if (active)
+        {
+            float tx = hmin.X + ImGui.GetTreeNodeToLabelSpacing() + ImGui.CalcTextSize(label).X + 8f;
+            ImGui.GetWindowDrawList().AddCircleFilled(new Vector2(tx, hmin.Y + hh * 0.5f), 3.5f, Theme.U(Theme.S.Primary));
+        }
+        float rightW = 36f + (zoneGet != null && zoneSet != null ? ZoneTogglesWidth(maskOnly, zoneGet()) : 0f);
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - rightW));
+        if (zoneGet != null && zoneSet != null)
+        {
+            if (maskOnly) MaskToggles(title, zoneGet, zoneSet);
+            else ZoneToggles(title, zoneGet, zoneSet);
+        }
+        var e = enabled;
+        bool switched = Theme.Switch("##en" + title, ref e, "Turn this group on or off. Touching any of its settings turns it on.");
+        if (switched) setEnabled(e);
+        return new GroupScope(show, show ? (IDisposable?)ImRaii.PushId(title) : null, card,
+                              this, dirtyBefore || switched, !enabled && !switched ? () => setEnabled(true) : null);
     }
 
     private int _maskSel;
@@ -3262,7 +5057,7 @@ public sealed class MainWindow : Window, IDisposable
         {
             cfg.DebugShowMask = !showing;
             cfg.MaskShowWhich = k + 1;
-            if (!showing) { cfg.DebugShowGate = false; cfg.DebugShowDepth = false; cfg.DebugShowClipping = false; cfg.DebugShowMatte = false; }
+            if (!showing) { cfg.DebugShowGate = false; cfg.DebugShowDepth = false; cfg.DebugShowClipping = false; cfg.DebugShowMatte = false; cfg.DebugShowBlur = false; }
             _dirty = true;
         }
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("Paint what this mask covers, green over a dimmed frame.");
@@ -3799,7 +5594,7 @@ public sealed class MainWindow : Window, IDisposable
         {
             cfg.DebugShowMask = !showing;
             cfg.MaskShowWhich = m + 1;
-            if (!showing) { cfg.DebugShowGate = false; cfg.DebugShowDepth = false; cfg.DebugShowClipping = false; cfg.DebugShowMatte = false; }
+            if (!showing) { cfg.DebugShowGate = false; cfg.DebugShowDepth = false; cfg.DebugShowClipping = false; cfg.DebugShowMatte = false; cfg.DebugShowBlur = false; }
             _dirty = true;
         }
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(
@@ -3885,45 +5680,6 @@ public sealed class MainWindow : Window, IDisposable
         _dirty = true;
     }
 
-    private void DrawFinder(PluginConfig cfg)
-    {
-        ImGui.PushItemWidth(200f);
-        var s = _search;
-        if (ImGui.InputTextWithHint("##find", "Search controls…", ref s, 64)) _search = s;
-        ImGui.PopItemWidth();
-        ImGui.SameLine();
-        if (!string.IsNullOrWhiteSpace(_search))
-        {
-            if (ImGui.SmallButton("Clear")) _search = string.Empty;
-            ImGui.SameLine();
-        }
-        bool favView = _filter == FilterMode.Favorites;
-        if (ImGui.Checkbox("★ Favorites", ref favView))
-            _filter = favView ? FilterMode.Favorites : FilterMode.None;
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Show only pinned groups.\nRight-click any group header to pin or unpin it.");
-
-        if (!string.IsNullOrWhiteSpace(_search)) _filter = FilterMode.Search;
-        else if (_filter == FilterMode.Search) _filter = FilterMode.None;
-
-        var on = EnabledGroups(cfg);
-        if (on.Count > 0 && _filter == FilterMode.None)
-        {
-            ImGui.TextDisabled($"On ({on.Count}):");
-            float avail = ImGui.GetContentRegionAvail().X;
-            for (int i = 0; i < on.Count; i++)
-            {
-                ImGui.SameLine();
-                if (ImGui.GetCursorPosX() > avail - 90f) { ImGui.NewLine(); ImGui.TextDisabled("     "); ImGui.SameLine(); }
-                if (ImGui.SmallButton(on[i].Label + "##on" + i)) _search = on[i].Label;
-                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Click to find this group");
-            }
-        }
-        if (_filter == FilterMode.Favorites && cfg.Pinned.Count == 0)
-            ImGui.TextDisabled("Nothing pinned yet — right-click a group header to pin it here.");
-        ImGui.Spacing();
-    }
-
     private static readonly (System.Reflection.PropertyInfo Prop, string Label)[] EnSwitches =
         Array.ConvertAll(
             Array.FindAll(typeof(PluginConfig).GetProperties(),
@@ -3992,14 +5748,47 @@ public sealed class MainWindow : Window, IDisposable
     {
         public readonly bool Show;
         private readonly IDisposable? _id;
-        public GroupScope(bool show, IDisposable? id) { Show = show; _id = id; }
-        public void Dispose() => _id?.Dispose();
+        private readonly Theme.CardScope _card;
+        private readonly MainWindow? _owner;
+        private readonly bool _dirtyBefore;
+        private readonly Action? _turnOn;
+        public GroupScope(bool show, IDisposable? id, Theme.CardScope card, MainWindow? owner = null, bool dirtyBefore = false, Action? turnOn = null)
+        { Show = show; _id = id; _card = card; _owner = owner; _dirtyBefore = dirtyBefore; _turnOn = turnOn; }
+        public void Dispose()
+        {
+            _id?.Dispose();
+            _card.Dispose();
+            if (_owner == null) return;
+            if (_owner._dirty && _turnOn != null) _turnOn();
+            _owner._dirty |= _dirtyBefore;
+        }
+    }
+
+    private float ZoneTogglesWidth(bool maskOnly, int bits)
+    {
+        float bw = ImGui.CalcTextSize("F").X + 14f + 2f;
+        int n = maskOnly ? 0 : 3;
+        int ticked = 0;
+        var cfg = Plugin.Config;
+        for (int k = 0; k < PluginConfig.MaskCount; k++)
+        {
+            if (cfg.MaskMode(k) == 0) continue;
+            n++;
+            if ((bits & ZoneBits.MaskBit(k)) != 0) ticked++;
+        }
+        float w = n * bw + (maskOnly ? 0f : 8f);
+        if (ticked >= 2) w += ImGui.CalcTextSize("only one").X + 16f;
+        return w;
     }
 
     private Vector3 ColorPick(string label, Vector3 v, Vector3 def)
     {
+        float lw = LabelColumn();
+        var pos = ImGui.GetCursorScreenPos();
+        ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(Shown(label));
-        ImGui.SameLine(130f);
+        ImGui.SameLine(0f, 0f);
+        ImGui.SetCursorScreenPos(new Vector2(pos.X + lw, pos.Y));
         if (ImGui.ColorEdit3("##" + label, ref v, ImGuiColorEditFlags.NoInputs)) _dirty = true;
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right)) { v = def; _dirty = true; }
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("Right-click: reset to default");
@@ -4025,7 +5814,7 @@ public sealed class MainWindow : Window, IDisposable
         PushUndo(cfg);
         if (!LookStore.Load(_lookSel, cfg, LookStore.Part.All)) return false;
         _dirty = true;
-        _loadedSnapshot = LookStore.Capture(cfg);
+        _loadedSnapshot = LookStore.Snap(cfg);
         _editedSinceLoad = false;
         MarkLookFileSeen();
         return true;
@@ -4053,13 +5842,6 @@ public sealed class MainWindow : Window, IDisposable
             if (ReloadSelected(cfg)) _status = $"‘{_lookSel}’ changed on disk — reloaded.";
         }
         else _loadedFileChanged = true;
-    }
-
-    private void DrawLooksTab(PluginConfig cfg)
-    {
-        using var tab = ImRaii.TabItem("Looks");
-        if (!tab) return;
-        LooksBody(cfg);
     }
 
     private void LooksBody(PluginConfig cfg)
@@ -4110,7 +5892,7 @@ public sealed class MainWindow : Window, IDisposable
                     if (LookStore.Load(_lookSel, cfg, LookStore.Part.All))
                     {
                         _dirty = true;
-                        _loadedSnapshot = LookStore.Capture(cfg);
+                        _loadedSnapshot = LookStore.Snap(cfg);
                         _editedSinceLoad = false;
                         MarkLookFileSeen();
                         _status = $"Reverted to the saved \u2018{_lookSel}\u2019.";
@@ -4204,7 +5986,7 @@ public sealed class MainWindow : Window, IDisposable
                     {
                         if (part == LookStore.Part.All)
                         {
-                            _loadedSnapshot = LookStore.Capture(cfg);
+                            _loadedSnapshot = LookStore.Snap(cfg);
                             _editedSinceLoad = false;
                         }
                         _status = part == LookStore.Part.All
@@ -4488,7 +6270,7 @@ public sealed class MainWindow : Window, IDisposable
                     _dirty = true;
                     if (part == LookStore.Part.All)
                     {
-                        _loadedSnapshot = LookStore.Capture(cfg);
+                        _loadedSnapshot = LookStore.Snap(cfg);
                         _editedSinceLoad = false;
                     }
                     MarkLookFileSeen();
@@ -4513,7 +6295,7 @@ public sealed class MainWindow : Window, IDisposable
         if (ImGui.Checkbox("Show what this covers##" + id, ref g))
         {
             Plugin.Config.DebugShowGate = g;
-            if (g) { Plugin.Config.DebugShowDepth = false; Plugin.Config.DebugShowClipping = false; Plugin.Config.DebugShowMatte = false; Plugin.Config.DebugShowMask = false; }
+            if (g) { Plugin.Config.DebugShowDepth = false; Plugin.Config.DebugShowClipping = false; Plugin.Config.DebugShowMatte = false; Plugin.Config.DebugShowMask = false; Plugin.Config.DebugShowBlur = false; }
             _dirty = true;
         }
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(
@@ -4527,7 +6309,7 @@ public sealed class MainWindow : Window, IDisposable
         if (ImGui.Checkbox("Raw depth##" + id, ref d))
         {
             Plugin.Config.DebugShowDepth = d;
-            if (d) { Plugin.Config.DebugShowGate = false; Plugin.Config.DebugShowClipping = false; Plugin.Config.DebugShowMatte = false; Plugin.Config.DebugShowMask = false; }
+            if (d) { Plugin.Config.DebugShowGate = false; Plugin.Config.DebugShowClipping = false; Plugin.Config.DebugShowMatte = false; Plugin.Config.DebugShowMask = false; Plugin.Config.DebugShowBlur = false; }
             _dirty = true;
         }
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(
@@ -4549,11 +6331,10 @@ public sealed class MainWindow : Window, IDisposable
 
     private void PushUndo(PluginConfig cfg)
     {
-        var now = LookStore.Capture(cfg);
-        _editedSinceLoad = _loadedSnapshot.Length > 0
-                           && !string.Equals(now, _loadedSnapshot, StringComparison.Ordinal);
-        if (_baseline.Length == 0) { _baseline = now; return; }
-        if (string.Equals(now, _baseline, StringComparison.Ordinal)) return;
+        var now = LookStore.Snap(cfg);
+        _editedSinceLoad = !_loadedSnapshot.IsNone && !now.SameAs(_loadedSnapshot);
+        if (_baseline.IsNone) { _baseline = now; return; }
+        if (now.SameAs(_baseline)) return;
         _undo.Add(_baseline);
         if (_undo.Count > UndoDepth) _undo.RemoveAt(0);
         _redo.Clear();
@@ -4564,10 +6345,10 @@ public sealed class MainWindow : Window, IDisposable
     {
         if (_savePending) PushUndo(cfg);
         if (_undo.Count == 0) { _status = "Nothing to undo."; return; }
-        _redo.Add(LookStore.Capture(cfg));
+        _redo.Add(LookStore.Snap(cfg));
         var j = _undo[_undo.Count - 1];
         _undo.RemoveAt(_undo.Count - 1);
-        LookStore.Apply(j, cfg, LookStore.Part.All);
+        LookStore.Restore(j, cfg);
         _baseline = j;
         _savePending = true;
         _status = $"Undo ({_undo.Count} left).";
@@ -4577,10 +6358,10 @@ public sealed class MainWindow : Window, IDisposable
     {
         if (_savePending) PushUndo(cfg);
         if (_redo.Count == 0) { _status = "Nothing to redo."; return; }
-        _undo.Add(LookStore.Capture(cfg));
+        _undo.Add(LookStore.Snap(cfg));
         var j = _redo[_redo.Count - 1];
         _redo.RemoveAt(_redo.Count - 1);
-        LookStore.Apply(j, cfg, LookStore.Part.All);
+        LookStore.Restore(j, cfg);
         _baseline = j;
         _savePending = true;
         _status = "Redo.";

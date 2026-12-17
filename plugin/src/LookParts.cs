@@ -43,6 +43,8 @@ public static partial class LookStore
         ["EdgeWrap"] = Part.Subject, ["EdgeWrapWidth"] = Part.Subject,
         ["ZoneRim"] = Part.Subject, ["ZoneWet"] = Part.Subject, ["ZoneSkin"] = Part.Subject,
         ["ZoneBeauty"] = Part.Subject,
+        ["EnLiq1"] = Part.Subject, ["EnLiq2"] = Part.Subject,
+        ["ZoneLiq1"] = Part.Subject, ["ZoneLiq2"] = Part.Subject,
 
         ["SoftBlurRadius"] = Part.Background, ["EnBackdrop"] = Part.Background,
         ["EnBgFill"] = Part.Background, ["EnBgBlur"] = Part.Background,
@@ -51,6 +53,7 @@ public static partial class LookStore
         ["ZoneBgPush"] = Part.Background, ["ZoneBgBlur"] = Part.Background,
         ["ZoneBgFill"] = Part.Background, ["ZoneBackdrop"] = Part.Background,
         ["ZoneFog"] = Part.Background,
+        ["EnMist"] = Part.Background, ["ZoneMist"] = Part.Background,
         ["ZoneFrost"] = Part.Background,
 
         ["EnVhs"] = Part.Fx, ["EnHud"] = Part.Fx, ["EnUnderwater"] = Part.Fx,
@@ -65,6 +68,14 @@ public static partial class LookStore
         ["ZoneTechnicolor"] = Part.Fx,
 
         ["EnElements"] = Part.Overlays, ["EnText"] = Part.Overlays,
+        ["EnPaint1"] = Part.Overlays, ["EnPaint2"] = Part.Overlays,
+        ["EnSky"] = Part.Background, ["ZoneSky"] = Part.Background,
+        ["EnPattern"] = Part.Fx, ["ZonePattern"] = Part.Fx,
+        ["EnFlare"] = Part.Light, ["ZoneFlare"] = Part.Light,
+        ["EnLevels"] = Part.Grade, ["ZoneLevels"] = Part.Grade, ["EnCdl"] = Part.Grade, ["ZoneCdl"] = Part.Grade,
+        ["EnPal"] = Part.Fx, ["ZonePal"] = Part.Fx,
+        ["EnLut"] = Part.Grade, ["ZoneLut"] = Part.Grade, ["EnCurves"] = Part.Grade, ["ZoneCurves"] = Part.Grade,
+        ["EnBw"] = Part.Grade, ["ZoneBw"] = Part.Grade, ["EnGradOver"] = Part.Grade, ["ZoneGradOver"] = Part.Grade, ["GradMapStops"] = Part.Grade, ["GradMapName"] = Part.Grade,
         ["EnFrame"] = Part.Overlays, ["Texts"] = Part.Overlays,
     };
 
@@ -85,18 +96,19 @@ public static partial class LookStore
         ("Shadow", Part.Light), ("Ground", Part.Light), ("Wash", Part.Light),
         ("Leak", Part.Light), ("Caustics", Part.Light),
 
-        ("Rim", Part.Subject), ("Skin", Part.Subject), ("Beauty", Part.Subject), ("Wet", Part.Subject),
+        ("Rim", Part.Subject), ("Skin", Part.Subject), ("Beauty", Part.Subject), ("Wet", Part.Subject), ("Liq", Part.Subject),
 
         ("BgB", Part.Background), ("Bg", Part.Background), ("Fg", Part.Background),
         ("Univ", Part.Background), ("Pat", Part.Background), ("Blend", Part.Background),
-        ("Fog", Part.Background), ("Frost", Part.Background),
+        ("Fog", Part.Background), ("Frost", Part.Background), ("Mist", Part.Background),
 
         ("Vhs", Part.Fx), ("Hud", Part.Fx), ("Uw", Part.Fx), ("Particle", Part.Fx),
         ("Bokeh", Part.Fx), ("Kuwahara", Part.Fx), ("Mosaic", Part.Fx), ("Irid", Part.Fx),
         ("Glitch", Part.Fx), ("Ink", Part.Fx), ("Halftone", Part.Fx), ("Ht", Part.Fx),
         ("Cel", Part.Fx), ("Techni", Part.Fx),
 
-        ("Elem", Part.Overlays), ("Frame", Part.Overlays),
+        ("Elem", Part.Overlays), ("Frame", Part.Overlays), ("Paint", Part.Overlays),
+        ("Lut", Part.Grade), ("Curve", Part.Grade), ("Bw", Part.Grade), ("GradOver", Part.Grade), ("Sky", Part.Background), ("Pattern", Part.Fx), ("Flare", Part.Light), ("Lv", Part.Grade), ("Cdl", Part.Grade), ("Pal", Part.Fx),
     };
 
     private static readonly HashSet<string> AlwaysCarried = new(StringComparer.Ordinal)
